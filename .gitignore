@@ -1,0 +1,12 @@
+/build/
+/out/
+/release/
+/.vs/
+/CMakeUserPresets.json
+/dependencies/*
+!/dependencies/README.md
+!/dependencies/RUST-PACKAGES.md
+/build-kit/runtime/*/ippview-archive-reader.exe
+*.user
+*.pdb
+*.tmp

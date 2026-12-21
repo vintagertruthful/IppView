@@ -1,0 +1,62 @@
+resvg 0.47.0 and Rust std from the 2026-12-03 nightly toolchain.
+
+adler2 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2
+arrayref 0.3.9 | BSD-2-Clause | https://github.com/droundy/arrayref
+arrayvec 0.7.9 | MIT OR Apache-2.0 | https://github.com/bluss/arrayvec
+autocfg 1.5.1 | Apache-2.0 OR MIT | https://github.com/cuviper/autocfg
+base64 0.22.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64
+bitflags 2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags
+bytemuck 1.25.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck
+byteorder-lite 0.1.0 | Unlicense OR MIT | https://github.com/image-rs/byteorder-lite
+cfg-if 1.0.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if
+color_quant 1.1.0 | MIT | https://github.com/image-rs/color_quant.git
+core_maths 0.1.1 | MIT | https://github.com/robertbastian/core_maths
+crc32fast 1.5.6 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast
+data-url 0.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url
+euclid 0.22.14 | MIT OR Apache-2.0 | https://github.com/servo/euclid
+fdeflate 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate
+flate2 1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs
+float-cmp 0.9.0 | MIT | https://github.com/mikedilger/float-cmp
+fontdb 0.23.0 | MIT | https://github.com/RazrFalcon/fontdb
+gif 0.14.2 | MIT OR Apache-2.0 | https://github.com/image-rs/image-gif
+image-webp 0.2.5 | MIT OR Apache-2.0 | https://github.com/image-rs/image-webp
+imagesize 0.14.0 | MIT | https://github.com/Roughsketch/imagesize
+kurbo 0.13.1 | Apache-2.0 OR MIT | https://github.com/linebender/kurbo
+libm 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins
+log 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log
+memchr 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr
+miniz_oxide 0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
+miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
+num-traits 0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num/num-traits
+pico-args 0.5.0 | MIT | https://github.com/RazrFalcon/pico-args
+png 0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png
+polycool 0.4.0 | MIT OR Apache-2.0 | https://github.com/linebender/kurbo
+quick-error 2.0.1 | MIT/Apache-2.0 | http://github.com/tailhook/quick-error
+resvg 0.47.0 | Apache-2.0 OR MIT | https://github.com/linebender/resvg
+rgb 0.8.53 | MIT | https://github.com/kornelski/rust-rgb
+roxmltree 0.21.2 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/roxmltree
+rustybuzz 0.20.1 | MIT | https://github.com/harfbuzz/rustybuzz
+simd-adler32 0.3.10 | MIT | https://github.com/mcountryman/simd-adler32
+simplecss 0.2.2 | Apache-2.0 OR MIT | https://github.com/linebender/simplecss
+siphasher 1.0.4 | MIT OR Apache-2.0 | https://github.com/jedisct1/rust-siphash
+slotmap 1.1.1 | Zlib | https://github.com/orlp/slotmap
+smallvec 1.16.6 | MIT OR Apache-2.0 | https://github.com/smallvec/smallvec
+strict-num 0.1.1 | MIT | https://github.com/RazrFalcon/strict-num
+svgtypes 0.16.2 | Apache-2.0 OR MIT | https://github.com/linebender/svgtypes
+tiny-skia 0.12.0 | BSD-3-Clause | https://github.com/linebender/tiny-skia
+tiny-skia-path 0.12.0 | BSD-3-Clause | https://github.com/linebender/tiny-skia/tree/master/path
+tinyvec 1.13.3 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/tinyvec
+ttf-parser 0.25.1 | MIT OR Apache-2.0 | https://github.com/harfbuzz/ttf-parser
+unicode-bidi 0.3.18 | MIT OR Apache-2.0 | https://github.com/servo/unicode-bidi
+unicode-bidi-mirroring 0.4.0 | MIT/Apache-2.0 | https://github.com/RazrFalcon/unicode-bidi-mirroring
+unicode-ccc 0.4.0 | MIT/Apache-2.0 | https://github.com/RazrFalcon/unicode-ccc
+unicode-properties 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/unicode-rs/unicode-properties
+unicode-script 0.5.9 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-script
+unicode-vo 0.1.0 | MIT/Apache-2.0 | https://github.com/RazrFalcon/unicode-vo
+usvg 0.47.0 | Apache-2.0 OR MIT | https://github.com/linebender/resvg
+version_check 0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check
+weezl 0.1.12 | MIT OR Apache-2.0 | https://github.com/image-rs/weezl
+xmlwriter 0.1.0 | MIT | https://github.com/RazrFalcon/xmlwriter
+zlib-rs 0.6.9 | Zlib | https://github.com/trifectatechfoundation/zlib-rs
+zune-core 0.5.4 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image
+zune-jpeg 0.5.15 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg

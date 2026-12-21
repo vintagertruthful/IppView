@@ -1,0 +1,30 @@
+IppView RAW decoder (codecs/ippview-raw.dll)
+
+The LibRaw 0.22.3 component is distributed under the Common Development and
+Distribution License, version 1.0 (CDDL-1.0). See LibRaw-CDDL.txt for the
+license and LibRaw-COPYRIGHT.txt and LibRaw-NOTICES.txt for attributions.
+The terms of IppView do not restrict your rights to the LibRaw source.
+
+The complete unmodified upstream source and documentation, including
+LICENSE.CDDL, are in LibRaw-0.22.3.tar.gz next to this notice.
+You can also download the same archive from
+https://www.libraw.org/data/LibRaw-0.22.3.tar.gz
+SHA-256 789f3c33466210a1a0907f747a97c715d21bbf4af712f257fcbbd90111b227e4
+
+To unpack, run tar -xzf LibRaw-0.22.3.tar.gz in a writable directory.
+To reproduce this configuration with the IppView build kit, use a Visual
+Studio 2022 x64 developer prompt with CMake and Ninja on PATH. Use an
+external ASCII output directory, with inputs pointing to the IppView tree
+as created by build-kit\build-path.ps1. Copy the archive to its libraw-sdk
+subdirectory to build offline, then run from the IppView project root
+
+  powershell -NoProfile -File build-kit\prepare-libraw.ps1 -Sdk <output>\libraw-sdk
+
+The standalone project in build-kit\libraw builds the library sources in
+Makefile.am excluding src/integration and src/x3f. It targets Windows 10
+x64, Release with static MSVC runtime (/MT), LIBRAW_BUILDLIB, USE_JPEG and
+USE_ZLIB. It uses the project's static libjpeg-turbo and zlib-ng libraries
+(see libjpeg-turbo-LICENSE.md, libjpeg-turbo-README.ijg, zlib-ng-LICENSE.md).
+No external Adobe DNG SDK, RawSpeed, GPL demosaic packs, OpenMP, Little CMS
+or X3F tools are enabled. The original LibRaw package includes portions of
+Adobe code under the MIT license as noted in LibRaw-COPYRIGHT.txt.

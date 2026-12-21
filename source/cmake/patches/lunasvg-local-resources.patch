@@ -1,0 +1,26 @@
+diff --git a/source/svgelement.cpp b/source/svgelement.cpp
+--- a/source/svgelement.cpp
++++ b/source/svgelement.cpp
+@@ -908,7 +908,8 @@ static Bitmap loadImageResource(const std::string& href)
+         return plutovg_surface_load_from_image_base64(input.data(), input.length());
+     }
+ 
+-    return plutovg_surface_load_from_image_file(href.data());
++    // Only load artwork embedded in the SVG document.
++    return Bitmap();
+ }
+ 
+ void SVGImageElement::parseAttribute(PropertyID id, const std::string& value)
+diff --git a/plutovg/source/plutovg-surface.c b/plutovg/source/plutovg-surface.c
+--- a/plutovg/source/plutovg-surface.c
++++ b/plutovg/source/plutovg-surface.c
+@@ -66,6 +66,9 @@
+ plutovg_surface_t* plutovg_surface_load_from_image_data(const void* data, int length)
+ {
+     int width, height, channels;
++    if(!stbi_info_from_memory(data, length, &width, &height, &channels)
++        || width <= 0 || height <= 0 || width > (16 * 1024 * 1024) / height)
++        return NULL;
+     stbi_uc* image = stbi_load_from_memory(data, length, &width, &height, &channels, STBI_rgb_alpha);
+     if(image == NULL)
+         return NULL;
