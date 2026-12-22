@@ -166,6 +166,7 @@ std::vector<Webtoon::Page> Webtoon::measure(const LayoutRequest& request, const 
         std::erase_if(pages, [](const Page& page) { return !page.archive; });
     } else {
         c.total = std::ranges::count_if(request.files, isWebtoonPath);
+        if (c.total < 2) return {};
         for (const auto& path : request.files) {
             if (cancelled()) return {};
             if (!isWebtoonPath(path)) continue;
@@ -218,7 +219,8 @@ std::vector<Webtoon::Page> Webtoon::measure(const LayoutRequest& request, const 
     return pages;
 }
 
-bool Webtoon::applyLayout(const std::vector<std::filesystem::path>& files, const ArchiveImage& archive) {
+bool Webtoon::applyLayout(const std::vector<std::filesystem::path>& files, const ArchiveImage& archive,
+                          bool requireSelectedPage) {
     auto result = layouts_.take();
     if (!result) return false;
     pages_ = std::move(result->second);
@@ -237,6 +239,12 @@ bool Webtoon::applyLayout(const std::vector<std::filesystem::path>& files, const
             if (archive) return page.archive == archive;
             return CompareStringOrdinal(page.source.path.c_str(), -1, start.c_str(), -1, TRUE) == CSTR_EQUAL;
         });
+        // Automatic entry must never substitute the first page for the file the user opened.
+        if (requireSelectedPage && (match == order_.end() || !pages_[*match].verified)) {
+            pages_.clear();
+            order_.clear();
+            return true;
+        }
         startIndex_ = match == order_.end() ? 0 : static_cast<size_t>(match - order_.begin());
     }
     return true;

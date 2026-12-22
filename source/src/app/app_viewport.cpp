@@ -148,7 +148,8 @@ void App::wheel(int delta, bool ctrl, Point point) {
         if (thumbnailStrip_->wheelAt(screen, delta)) return;
     }
     if (!ctrl && reading() && (hasImage() || firstFramePixels_)) {
-        scrollReading(-static_cast<double>(dip(96)) * delta / WHEEL_DELTA, true);
+        const double speed = prefs_.customReadingWheel ? prefs_.readingWheelPercent / 100.0 : 1.0;
+        scrollReading(-static_cast<double>(dip(96)) * speed * delta / WHEEL_DELTA, true);
     } else if (!ctrl && !compareActive() && view_.mode == ZoomMode::Width && hasImage()) {
         view_.pan.y += static_cast<float>(dip(96)) * delta / WHEEL_DELTA;
         view_.clamp(canvasSize(), imageSize());

@@ -64,6 +64,7 @@ enum class LongImageDetection { Off, Prompt, Auto };
 enum class ContextMenuStyle { Modern, Classic };
 enum class NavigatorMode { Embedded, Detached, Right, Left, Auto, Off };
 inline constexpr std::array themeLabels{L"跟随系统", L"浅色", L"深色"};
+inline constexpr std::array readingWheelSteps{50u, 75u, 100u, 125u, 150u, 200u, 300u};
 inline constexpr std::array wheelZoomSteps{5u, 10u, 15u, 25u};
 // Zero disables the corresponding cap. The compression action still requires a smaller copy.
 inline constexpr std::array compressionPercents{
@@ -138,6 +139,9 @@ struct Preferences {
     unsigned wheelZoomPercent = 10;
     bool freePan = false;
     LongImageDetection longImageDetection = LongImageDetection::Prompt;
+    bool defaultWebtoon = false;
+    bool customReadingWheel = false;
+    unsigned readingWheelPercent = 150;
     bool readingScrollbar = true;
     bool readingReminder = true;
     bool rememberReading = false;

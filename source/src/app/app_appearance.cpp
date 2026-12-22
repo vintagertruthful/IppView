@@ -416,6 +416,7 @@ bool App::applySettings() {
     const bool saved = savePreferences(configPath_, savedPrefs_, prefs_);
     if (saved) savedPrefs_ = prefs_;
     if (previous.rememberReading != prefs_.rememberReading) {
+        resetProgress();
         loadReadingProgress(false, false);
         if (prefs_.rememberReading && saved) scheduleProgress();
     }

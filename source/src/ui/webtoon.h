@@ -36,7 +36,8 @@ public:
     void reset();
     bool active() const { return active_; }
     bool ready() const { return !order_.empty(); }
-    bool applyLayout(const std::vector<std::filesystem::path>& files, const ArchiveImage& archive);
+    bool applyLayout(const std::vector<std::filesystem::path>& files, const ArchiveImage& archive,
+                     bool requireSelectedPage = false);
     bool reorder(const std::vector<std::filesystem::path>& files, const ArchiveImage& archive);
     bool applyPixels(Renderer& renderer);
     void resize(Point canvas, float width, bool keepCenter = false);

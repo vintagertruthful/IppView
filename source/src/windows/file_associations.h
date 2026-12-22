@@ -16,10 +16,13 @@ struct FileAssociation {
     bool available;
     bool registered;
     bool currentDefault;
+    bool needsChoice;
 };
 
 std::vector<FileAssociation> readFileAssociations();
-LSTATUS applyFileAssociations(std::span<const std::wstring_view> selected);
+inline constexpr std::wstring_view installedFormatsOption = L"--ippview-installed-formats=";
+LSTATUS applyInstalledFormats(std::wstring_view selection);
+LSTATUS applyFileAssociations(std::span<const std::wstring_view> selected, HWND owner);
 LSTATUS registerImageViewer(AssociationScope scope = AssociationScope::User);
 LSTATUS unregisterImageViewer(AssociationScope scope = AssociationScope::User);
 bool hasDefaultAppsRegistration();

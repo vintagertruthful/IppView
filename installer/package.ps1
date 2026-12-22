@@ -7,7 +7,7 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../release')
 )
 $ErrorActionPreference = 'Stop'
-$version = '0.5-beta.1'
+$version = '0.5.10beta'
 $box = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $build = (Resolve-Path -LiteralPath (Join-Path $BuildDirectory $Edition)).Path
 $cache = Join-Path $build 'app-x64/CMakeCache.txt'
@@ -126,13 +126,30 @@ for ($g = 0; $g -lt $groups.Count; $g++) {
         $i = $controls.Count
         $controls.Add("AddFormat($i, $g, '$ext');")
         $cap = 'Root: HKA; Subkey: "{#Caps}\FileAssociations"; ValueName: ".' + $ext + '"; '
-        $open = 'Root: HKA; Subkey: "{#Classes}.' + $ext + '\OpenWithProgids"; ValueName: "{#Prog}"; '
-        $registry.Add('Root: HKA; Subkey: "{#Classes}.' + $ext + '"; Flags: uninsdeletekeyifempty; Check: Selected(' + $i + ')')
-        $registry.Add($cap + 'ValueType: string; ValueData: "{#Prog}"; Flags: uninsdeletevalue; Check: Selected(' + $i + ')')
-        $registry.Add($open + 'ValueType: string; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: Selected(' + $i + ')')
-        foreach ($key in $cap, $open) {
-            $registry.Add($key + 'Flags: deletevalue dontcreatekey; Check: not Selected(' + $i + ')')
-        }
+        $typed = '{#Prog}.' + $ext
+        $key = 'Root: HKA; Subkey: "{#Classes}' + $typed
+        $when = "; Check: UseTyped($i)"
+        $registry.Add($key + '"; ValueType: string; ValueData: "{cm:Image}"' + $when)
+        $registry.Add($key + '\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "IppView"' + $when)
+        $registry.Add($key + '\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\ippview.exe"",0"' + $when)
+        $registry.Add($key + '\DefaultIcon"; ValueType: expandsz; ValueData: "{code:ShellImageIcon}"' + $when)
+        $registry.Add($key + '\shell\open\command"; ValueType: string; ValueData: """{app}\ippview.exe"" ""%1"""' + $when)
+
+        $handler = '{code:Handler|' + $i + '}'
+        $typeEntry = 'Root: HKA; Subkey: "{#Classes}.' + $ext + '"; '
+        $registry.Add($typeEntry + "Flags: uninsdeletekeyifempty; Check: Selected($i)")
+        $typeEntry += 'ValueName: ""; '
+        # Migrate only our own mapping. Other viewers keep their system file type.
+        $value = 'ValueType: string; ValueData: "' + $handler + '"; '
+        $registry.Add($typeEntry + $value + "Check: Selected($i) and OwnsType('$ext')")
+        $registry.Add($typeEntry + $value + "Flags: createvalueifdoesntexist; Check: Selected($i)")
+        $registry.Add($typeEntry + "Flags: deletevalue dontcreatekey; Check: not Selected($i) and OwnsType('$ext')")
+        $registry.Add($cap + $value + "Flags: uninsdeletevalue; Check: Selected($i)")
+        $registry.Add($cap + "Flags: deletevalue dontcreatekey; Check: not Selected($i)")
+        $open = 'Root: HKA; Subkey: "{#Classes}.' + $ext + '\OpenWithProgids"; ValueName: "'
+        $registry.Add($open + $handler + '"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: Selected(' + $i + ')')
+        $registry.Add($open + '{#Prog}"; Flags: deletevalue dontcreatekey; Check: not UseShared(' + $i + ')')
+        $registry.Add($open + $typed + '"; Flags: deletevalue dontcreatekey; Check: not UseTyped(' + $i + ')')
     }
 }
 if ($seen.Count -ne 86) { throw 'Incorrect extension count.' }

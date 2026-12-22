@@ -933,8 +933,14 @@ void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
             showBrowseFeedback(L"对比仅支持单页 SDR 静图");
         }
     }
-    if (hasImage()) considerReading(image_, true);
-    else {
+    // Only a fresh file, folder or archive open can start a chapter. Paging,
+    // reloads and leaving a chapter must respect the user's current mode.
+    const bool startChapter = prefs_.defaultWebtoon && offerProgress_ && readingCheckPending_ &&
+        !slideshow_ && !compare_.bitmap && !picks_.filtered && !pendingBrowseSteps_ &&
+        (scanning_ || collectionSize() > 1) && canStartWebtoon();
+    if (hasImage()) {
+        if (!startChapter) considerReading(image_, true);
+    } else {
         if (readingCheckPending_ && reading()) endReading();
         readingCheckPending_ = false;
         preparedGraphics_.reset();
@@ -955,7 +961,16 @@ void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
     syncButtons();
     // Present the decoded image before queued toolbar and caption paints.
     if (hasImage() && !presentedMs_ && !liveResize_) UpdateWindow(canvasWindow());
-    if (hasImage()) loadReadingProgress(std::exchange(offerProgress_, false), wholeChapter_);
+    if (!hasImage()) return;
+    resetProgress();
+    const auto epoch = progressEpoch_;
+    loadReadingProgress(std::exchange(offerProgress_, false), wholeChapter_);
+    // A progress prompt can restore either reader or dispatch another open.
+    if (startChapter && progressEpoch_ == epoch && !shuttingDown_) {
+        if (!reading() && canStartWebtoon()) beginWebtoon(true);
+        if (!reading()) considerReading(image_, true);
+        else readingCheckPending_ = carryReading_ = false;
+    }
 }
 
 } // namespace ippview::viewer

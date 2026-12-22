@@ -1,4 +1,4 @@
-# 构建 IppView v0.5 Beta 1
+# 构建 IppView v0.5.10beta
 
 主程序采用 MSVC 和 Windows SDK。发行构建使用 Visual Studio 2022 Build Tools、Windows SDK 10.0.26100.0、CMake 3.31.8 和 Ninja 1.12.1。归档助手使用 Go。准备 [匹配架构的依赖路径](../dependencies/README.md)，将 CMake、Ninja 和 Go 加入构建终端的 PATH。离线构建可先放入已编译的对应架构归档助手。
 
@@ -21,4 +21,4 @@ build-kit\build.cmd x64 E:\ippview-build Win10
 
 两个预设使用 libarchive 读取 7z／CB7，JPEG 增益图显示基础图。请通过 IPPVIEW_IPPSTILL_SOURCE 指定 [IppStill](https://github.com/vintagertruthful/IppStill) 的源码目录。IppStill 提供 HEIC、HEIF、HIF 与 AVIF 解码。部分 HEIF 可回退至系统，相机 RAW 完整解码使用 LibRaw。
 
-主程序和安装器的 Windows 数字版本为 `0.5.0.0`，显示版本为 `0.5.0 Beta 1`。正式发放新构建时使用与验证材料对应的新标签和版本文件名。
+主程序和安装器的 Windows 数字版本为 `0.5.10.0`，显示版本为 `0.5.10beta`。正式发放新构建时使用与验证材料对应的新标签和版本文件名。

@@ -358,7 +358,7 @@ private:
     std::vector<ReadingTileDraw> webtoonDraw_;
     std::optional<float> webtoonWidth_;
     std::wstring webtoonTitle_;
-    bool skipAutoReading_{};
+    bool skipAutoReading_{}, openingDefaultWebtoon_{};
     std::optional<float> readingGrab_;
     ULONGLONG lastReadingTick_{};
     bool carryReading_{}, readingCheckPending_{}, readingHint_{}, readingLocked_{};
@@ -534,7 +534,7 @@ private:
         return CommandMode{bool(activeArchive_), inWebtoon()}.allows(id);
     }
     void appendCommandItem(HMENU parent, Command id, const wchar_t* translated, bool enabled, bool marked) const;
-    void beginWebtoon();
+    void beginWebtoon(bool automatic = false);
     void leaveWebtoon(bool openSelected);
     void applyWebtoonLayout();
     void reorderWebtoon();

@@ -11,7 +11,7 @@ bool App::canStartWebtoon() const {
                              isWebtoonPath(current_));
 }
 
-void App::beginWebtoon() {
+void App::beginWebtoon(bool automatic) {
     clearVision(true);
     if (view_.mode == ZoomMode::Reading) endReading();
     if (!webtoon_) {
@@ -21,6 +21,7 @@ void App::beginWebtoon() {
             return;
         }
     }
+    openingDefaultWebtoon_ = automatic;
     dismissReadingHint();
     stopAnimation();
     setSlideshow(false);
@@ -50,6 +51,7 @@ void App::leaveWebtoon(bool openSelected) {
     hideReadingTooltip(true);
     stopReadingScroll();
     releaseReadingScrollbar();
+    openingDefaultWebtoon_ = false;
     webtoon_->reset();
     webtoonDraw_.clear();
     webtoonWidth_.reset();
@@ -76,13 +78,21 @@ void App::leaveWebtoon(bool openSelected) {
 
 void App::applyWebtoonLayout() {
     if (!inWebtoon()) return;
-    if (!webtoon_->applyLayout(files_, activeArchive_)) {
+    if (!webtoon_->applyLayout(files_, activeArchive_, openingDefaultWebtoon_)) {
         if (!webtoon_->ready()) syncWebtoonPosition();
         return;
     }
+    const bool automatic = std::exchange(openingDefaultWebtoon_, false);
     if (webtoon_->size() < 2) {
         const auto progress = webtoon_->progress();
         leaveWebtoon(false);
+        if (automatic) {
+            // A single page or an unreadable neighbour is normal on automatic entry.
+            readingCheckPending_ = true;
+            considerReading(image_, true);
+            refresh();
+            return;
+        }
         const auto message = progress.status != ArchiveStatus::Ok ? archiveStatusMessage(progress.status) :
             progress.limited ? L"部分图片超出阅读预算，可读取的静态页不足两张。" :
             activeArchive_ ? L"此压缩包需要至少两张静态 JPEG、PNG、WebP 或 AVIF 图片才能连续阅读。" :
@@ -207,6 +217,7 @@ void App::endReading() {
 
 void App::considerReading(const Image& image, bool ready) {
     if (!readingCheckPending_) return;
+    if (!ready && prefs_.defaultWebtoon && offerProgress_) return;
     const auto size = canvasSize();
     const Point source{static_cast<float>(image.width), static_cast<float>(image.height)};
     const auto oriented = view_.orientedSize(source);

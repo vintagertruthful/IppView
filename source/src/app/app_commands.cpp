@@ -522,10 +522,25 @@ void App::command(Command id) {
     case OpenWith: {
         if (!hasSourceFile()) break;
         const auto path = current_;
-        const OPENASINFO info{path.c_str(), nullptr, OAIF_EXEC};
-        const HRESULT result = SHOpenWithDialog(window, &info);
-        if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CANCELLED) && result != E_ABORT)
+        // Explorer's verb lets Windows offer both a persistent choice and a one-time open.
+        SHELLEXECUTEINFOW request{sizeof(request)};
+        request.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        request.hwnd = window;
+        request.lpVerb = L"openas";
+        request.lpFile = path.c_str();
+        request.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&request)) break;
+        const DWORD error = GetLastError();
+        if (error == ERROR_CANCELLED) break;
+        if (error == ERROR_NO_ASSOCIATION || error == ERROR_NOT_SUPPORTED) {
+            // Some shells lack the verb. Keep the single-use picker available there.
+            const OPENASINFO info{path.c_str(), nullptr, OAIF_EXEC};
+            const HRESULT result = SHOpenWithDialog(window, &info);
+            if (SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_CANCELLED) || result == E_ABORT) break;
             reportFileError(tr(L"无法打开 Windows 的应用选择窗口。"), static_cast<DWORD>(result));
+        } else {
+            reportFileError(tr(L"无法打开 Windows 的应用选择窗口。"), error);
+        }
         break;
     }
     case PageBack: case PageNext:

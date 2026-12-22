@@ -60,7 +60,6 @@ void App::resetProgress() {
 }
 
 void App::loadReadingProgress(bool offer, bool wholeChapter) {
-    resetProgress();
     if (!prefs_.rememberReading || !localFile(current_) || loading_ || !hasImage() || slideshow_) return;
     progressSource_ = fileRevision(current_);
     if (!progressSource_ || !progressSource_->id || (activeArchive_ && !archiveUnchanged(*activeArchive_.archive))) return;

@@ -78,6 +78,8 @@ constexpr std::array fields{
     BooleanField{L"navigation", L"sequentialBrowse", &Preferences::sequentialBrowse},
     BooleanField{L"viewer", L"pixelMode", &Preferences::pixels},
     BooleanField{L"viewer", L"freePan", &Preferences::freePan},
+    BooleanField{L"viewer", L"defaultWebtoon", &Preferences::defaultWebtoon},
+    BooleanField{L"viewer", L"customReadingWheel", &Preferences::customReadingWheel},
     BooleanField{L"viewer", L"readingScrollbar", &Preferences::readingScrollbar},
     BooleanField{L"viewer", L"readingReminder", &Preferences::readingReminder},
     BooleanField{L"viewer", L"rememberReading", &Preferences::rememberReading},
@@ -370,6 +372,10 @@ Preferences loadPreferences(const fs::path& path) {
     if (readingWidth == L"wide") result.readingWidth = ReadingWidth::Wide;
     else if (readingWidth == L"fit") result.readingWidth = ReadingWidth::Fit;
     const auto viewer = section(root.Get(), L"viewer");
+    double speed{};
+    if (viewer && SUCCEEDED(viewer->GetNamedNumber(HStringReference(L"readingWheelPercent").Get(), &speed))) {
+        for (const auto step : readingWheelSteps) if (speed == step) result.readingWheelPercent = step;
+    }
     double zoom{};
     if (viewer && SUCCEEDED(viewer->GetNamedNumber(HStringReference(L"wheelZoomPercent").Get(), &zoom))) {
         for (const auto step : wheelZoomSteps) if (zoom == step) result.wheelZoomPercent = step;
@@ -515,6 +521,11 @@ bool savePreferences(const fs::path& path, const Preferences& before, const Pref
             settings.readingWidth == ReadingWidth::Fit ? L"fit" : L"comfortable")) return false;
     if (before.wheelPages != settings.wheelPages && !writeString(L"viewer", L"mouseWheelAction", settings.wheelPages ? L"navigate" : L"zoom"))
         return false;
+    if (before.readingWheelPercent != settings.readingWheelPercent) {
+        ComPtr<IJsonValue> speed;
+        if (FAILED(values->CreateNumberValue(settings.readingWheelPercent, &speed)) ||
+            !insert(root.Get(), L"viewer", L"readingWheelPercent", speed.Get())) return false;
+    }
     if (before.wheelZoomPercent != settings.wheelZoomPercent) {
         ComPtr<IJsonValue> step;
         if (FAILED(values->CreateNumberValue(settings.wheelZoomPercent, &step)) ||

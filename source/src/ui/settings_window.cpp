@@ -46,8 +46,10 @@ constexpr int associationSelect = 500, associationInvert = 501, associationApply
 constexpr int associationBase = 600;
 constexpr std::array formatGroups{L"常用与矢量", L"现代图像", L"相机 RAW", L"其他图像"};
 constexpr std::array languageLabels{L"简体中文", L"English"};
-constexpr std::array associationActionLabels{L"全选", L"反选", L"应用候选", L"Windows 默认应用"};
+constexpr std::array associationActionLabels{L"全选", L"反选", L"应用关联", L"Windows 默认应用"};
 constexpr std::array zoomLabels{L"5% / 格", L"10% / 格", L"15% / 格", L"25% / 格"};
+constexpr std::array readingWheelLabels{L"0.5×", L"0.75×", L"1×", L"1.25×", L"1.5×", L"2×", L"3×"};
+static_assert(readingWheelLabels.size() == readingWheelSteps.size());
 constexpr std::array readingDetectionLabels{L"关闭", L"提示", L"自动进入"};
 constexpr std::array wheelLabels{L"缩放", L"切换图片"};
 constexpr std::array browseLabels{L"快速跳转", L"逐张显示"};
@@ -95,7 +97,7 @@ enum class Field { Language, Theme, SystemDefaults, WindowCorners, WindowLayout,
                    Toolbar, Cache, DiskCacheLimit, DiskCacheFolder, DiskCacheStatus, SoftwareRendering, MenuStyle, MenuCopy, MenuFiles, MenuOutput, MenuTransforms, ConfirmDelete,
                    CompressionEnabled, CompressionPercent, CompressionLimit, DeleteMode, WallpaperMode, BorderlessTitle, AnimationBar, BrowsePolicy, Build,
                    ShowThumbnails, PinThumbnails, RawDecode, AnimationBarThumbnails, MenuDiagnostics, DiagnosticFolder,
-                   DiagnosticGuide, CopyEnvironment, ReadingDetection, ReadingScrollbar, ReadingReminder, RememberReading, AutoQr, VisionToolbar, VisionSetup, ReadingTools, LivePhotoPlayback, CornerDetails, CornersBack,
+                   DiagnosticGuide, CopyEnvironment, DefaultWebtoon, CustomReadingWheel, ReadingWheel, ReadingDetection, ReadingScrollbar, ReadingReminder, RememberReading, AutoQr, VisionToolbar, VisionSetup, ReadingTools, LivePhotoPlayback, CornerDetails, CornersBack,
                    GitHubReleases, MenuTool, MenuOther, MenuReset, CornerOverrideFirst };
 constexpr std::array cornerOverrideLabels{L"跟随全局", L"圆角", L"直角"};
 constexpr std::array cornerTargetLabels{
@@ -117,6 +119,7 @@ std::span<const wchar_t* const> choiceLabels(Field field) {
     case Field::Theme: return themeLabels;
     case Field::WheelZoom: return zoomLabels;
     case Field::Wheel: return wheelLabels;
+    case Field::ReadingWheel: return readingWheelLabels;
     case Field::ReadingDetection: return readingDetectionLabels;
     case Field::BrowsePolicy: return browseLabels;
     case Field::Pixels: return pixelLabels;
@@ -178,6 +181,7 @@ Section sectionOf(const Row& row) {
     case Field::AnimationBar: case Field::AnimationBarThumbnails: return Section::Animation;
     case Field::Wheel: case Field::WheelZoom: case Field::FreePan: return Section::Zoom;
     case Field::Loop: case Field::BrowsePolicy: return Section::Browsing;
+    case Field::DefaultWebtoon: case Field::CustomReadingWheel: case Field::ReadingWheel:
     case Field::ReadingDetection: case Field::ReadingScrollbar: case Field::ReadingReminder:
     case Field::RememberReading: return Section::LongImageReading;
     case Field::EmbeddedIcc: case Field::DisplayIcc: case Field::ShowHdrButton: case Field::SrgbFallback: return Section::Color;
@@ -246,7 +250,7 @@ constexpr std::array baseRows{
     Row{Page::Image, Field::RawDecode, L"RAW 显示方式", L"无法确认完整像素时会标明预览来源。", true},
 #endif
     Row{Page::Image, Field::Pixels, L"缩放插值", L"需要查看像素边缘时可切换到逐像素显示。", true},
-    Row{Page::Image, Field::Formats, L"支持的图片格式与文件关联", L"展开格式清单、候选注册和 Windows 默认打开方式。", true},
+    Row{Page::Image, Field::Formats, L"支持的图片格式与文件关联", L"选择关联格式，查看 Windows 当前的默认应用。", true},
     Row{Page::Performance, Field::Memory, L"当前进程私有提交量", L"对应任务管理器「详细信息」中的提交大小。", true},
     Row{Page::Advanced, Field::MenuDiagnostics, L"菜单诊断日志", L"记录菜单展开、绘制和系统环境，便于排查二级菜单问题。", true, &Preferences::menuDiagnostics},
     Row{Page::Advanced, Field::DiagnosticFolder, L"诊断日志目录", L"复现问题后，在这里找到菜单日志。", true},
@@ -288,8 +292,11 @@ constexpr std::array baseRows{
     Row{Page::Appearance, Field::AnimationBar, L"动图控制栏位置", L"自由模式可拖动控制栏空白处，位置会自动保存。", true},
     Row{Page::Appearance, Field::AnimationBarThumbnails, L"动图控制栏与目录缩略图", L"控制栏固定下方时，可放在缩略图带上方或与它重叠。", true},
     Row{Page::Browsing, Field::BrowsePolicy, L"连续翻图策略", L"逐张先显示预览，快速跳转优先最新请求。", true},
+    Row{Page::Browsing, Field::DefaultWebtoon, L"默认开启条漫连续阅读", L"打开图片时，从当前页连续阅读文件夹或压缩包里的图片。", true, &Preferences::defaultWebtoon},
     Row{Page::Browsing, Field::ReadingDetection, L"长图检测", L"打开需要纵向滚动的长图时，可以先提示或直接进入阅读。", true},
     Row{Page::Browsing, Field::ReadingReminder, L"长图检测气泡", L"检测到长图时在图标旁显示可点击的提醒。", true, &Preferences::readingReminder},
+    Row{Page::Browsing, Field::CustomReadingWheel, L"自定义长图滚轮速度", L"同时适用于条漫。关闭后恢复 1×，保留上次选择。", true, &Preferences::customReadingWheel},
+    Row{Page::Browsing, Field::ReadingWheel, L"阅读滚轮速度", L"调整每格滚动距离。选择后自动开启自定义速度。", true},
     Row{Page::Browsing, Field::RememberReading, L"保存阅读进度", L"仅保存在本机。右键可删除长图或章节进度。", true, &Preferences::rememberReading},
     Row{Page::Browsing, Field::ReadingScrollbar, L"显示滚动条", L"在长图阅读时显示画布右侧的悬浮滚动条。", true, &Preferences::readingScrollbar},
     Row{Page::About, Field::Build, L"版本与架构", L"", false},
@@ -1049,7 +1056,7 @@ struct SettingsWindow::Impl {
             EnableWindow(item.control, item.format.available);
             SendMessageW(item.control, BM_SETCHECK, item.selected ? BST_CHECKED : BST_UNCHECKED, 0);
             const auto label = std::wstring(item.format.extension) +
-                (item.format.currentDefault ? tr(L" · 当前默认") : item.format.registered ? tr(L" · 已注册候选") : L"") +
+                (item.format.currentDefault ? tr(L" · 当前默认") : item.format.registered ? (item.format.needsChoice ? tr(L" · 待选择") : tr(L" · 其他应用")) : L"") +
                 (item.format.available ? L"" : tr(L" · 缺随附解码组件"));
             SetWindowTextW(item.control, label.c_str());
             invalidateButton(item.control);
@@ -1076,11 +1083,13 @@ struct SettingsWindow::Impl {
         } else if (id == associationApply) {
             std::vector<std::wstring_view> selected;
             for (const auto& item : associationItems) if (item.selected) selected.push_back(item.format.extension);
-            const auto status = applyFileAssociations(selected);
+            const auto status = applyFileAssociations(selected, window);
             refreshAssociations(status != ERROR_SUCCESS);
-            associationNote = status == ERROR_SUCCESS ? (selected.empty() ? tr(L"已移除 IppView 的候选注册。")
-                : tr(L"候选已注册。请在 Windows 默认应用里确认打开方式。"))
-                : tr(L"部分关联操作未完成，可重新应用。Windows 错误码 ") + std::to_wstring(status);
+            if (status == ERROR_CANCELLED) associationNote = tr(L"已取消授权，未更改关联。");
+            else if (status != ERROR_SUCCESS)
+                associationNote = tr(L"部分关联操作未完成，可重新应用。Windows 错误码 ") + std::to_wstring(status);
+            else if (selected.empty()) associationNote = tr(L"已取消所选关联。");
+            else associationNote = tr(L"已应用。若双击时弹出选择窗口，请选 IppView。");
         } else if (id == associationWindows) {
             if (!openDefaultApps(window, hasDefaultAppsRegistration())) associationNote = tr(L"无法打开 Windows 默认应用设置。");
         } else if (id >= associationBase && id < associationBase + static_cast<int>(associationItems.size())) {
@@ -1351,6 +1360,10 @@ struct SettingsWindow::Impl {
         case Field::WheelZoom:
             return static_cast<int>(std::ranges::find(wheelZoomSteps, prefs.wheelZoomPercent) - wheelZoomSteps.begin());
         case Field::Wheel: return prefs.wheelPages;
+        case Field::ReadingWheel: {
+            const auto speed = prefs.customReadingWheel ? prefs.readingWheelPercent : 100u;
+            return static_cast<int>(std::ranges::find(readingWheelSteps, speed) - readingWheelSteps.begin());
+        }
         case Field::ReadingDetection: return static_cast<int>(prefs.longImageDetection);
         case Field::BrowsePolicy: return prefs.sequentialBrowse;
         case Field::Pixels: return prefs.pixels;
@@ -1427,6 +1440,10 @@ struct SettingsWindow::Impl {
         case Field::WheelZoom: prefs.wheelZoomPercent = wheelZoomSteps[index]; break;
         case Field::Overview: prefs.navigator = navigatorOptions[index].mode; break;
         case Field::Wheel: prefs.wheelPages = index != 0; break;
+        case Field::ReadingWheel:
+            prefs.readingWheelPercent = readingWheelSteps[index];
+            prefs.customReadingWheel = true;
+            break;
         case Field::ReadingDetection: prefs.longImageDetection = static_cast<LongImageDetection>(index); break;
         case Field::BrowsePolicy: prefs.sequentialBrowse = index != 0; break;
         case Field::Pixels: prefs.pixels = index != 0; break;
@@ -1677,7 +1694,7 @@ struct SettingsWindow::Impl {
             return;
         case Field::SystemDefaults:
             if (!hasDefaultAppsRegistration() && registerImageViewer() != ERROR_SUCCESS) {
-                MessageBoxW(window, tr(L"无法将 IppView 注册为 Windows 默认应用候选。"),
+                MessageBoxW(window, tr(L"无法将 IppView 注册为 Windows 默认应用关联。"),
                             L"IppView", MB_OK | MB_ICONWARNING);
             } else if (!openDefaultApps(window, true)) {
                 MessageBoxW(window, tr(L"无法打开 Windows 默认应用设置。"), L"IppView", MB_OK | MB_ICONWARNING);
@@ -1748,7 +1765,7 @@ struct SettingsWindow::Impl {
             selected += item.selected;
         }
         const auto summary = std::to_wstring(available) + tr(L" 种可打开     ") + std::to_wstring(selected) +
-            tr(L" 项勾选     ") + std::to_wstring(registered) + tr(L" 项候选     ") + std::to_wstring(defaults) + tr(L" 项当前默认");
+            tr(L" 项勾选     ") + std::to_wstring(registered) + tr(L" 项已登记     ") + std::to_wstring(defaults) + tr(L" 项当前默认");
         const int saved = SaveDC(dc);
         IntersectClipRect(dc, left() - 1, top(), rc.right - dip(24), bottom());
         const int summaryTop = top() - offset + formatSummaryY();
@@ -1775,7 +1792,7 @@ struct SettingsWindow::Impl {
         const auto pending = pendingAssociations();
         const std::wstring note = !associationNote.empty() ? associationNote :
             pending ? std::to_wstring(pending) + tr(L" 项更改未应用") :
-                      tr(L"先应用候选格式，再通过 Windows 默认应用选择打开方式。");
+                      tr(L"双击待选择的图片，选择 IppView，再选“始终”或“仅一次”。");
         text(dc, font, colors.muted, note, {left(), bottom() + dip(7), rc.right - dip(24), bottom() + dip(39)},
              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
@@ -1914,7 +1931,7 @@ struct SettingsWindow::Impl {
             DeleteObject(pen);
         }
         const auto* status = !item.format.available ? tr(L"缺解码组件") : item.format.currentDefault ? tr(L"当前默认") :
-            item.format.registered ? tr(L"已是候选") : nullptr;
+            item.format.registered ? (item.format.needsChoice ? tr(L"待选择") : tr(L"其他应用")) : nullptr;
         const LONG labelEnd = status ? box.right - dip(80) : box.right - dip(6);
         text(dc, font, item.format.available ? colors.text : colors.muted, item.format.extension,
              {dip(34), 0, labelEnd, box.bottom}, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);

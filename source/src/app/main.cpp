@@ -11,6 +11,7 @@ using namespace ippview;
 using namespace ippview::viewer;
 
 std::optional<int> associationCommand(std::wstring_view command) {
+    if (command.starts_with(installedFormatsOption)) return applyInstalledFormats(command.substr(installedFormatsOption.size()));
     if (command == L"--register-image-viewer") return registerImageViewer();
     if (command == L"--unregister-image-viewer") return unregisterImageViewer();
     if (command == L"--register-image-viewer-machine") return registerImageViewer(AssociationScope::Machine);
