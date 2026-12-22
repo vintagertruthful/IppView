@@ -10,7 +10,7 @@ set(IPPVIEW_M1_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../../../new-decoder2/core" CAC
 target_sources(ippview PRIVATE src/imaging/extended_image.cpp
     src/imaging/raw_preview.cpp src/imaging/raw_camera.cpp src/imaging/raw_tiff.cpp
     "${IPPVIEW_M1_CORE}/input.cpp" "${IPPVIEW_M1_CORE}/pixel.cpp" "${IPPVIEW_M1_CORE}/scan.cpp")
-set_property(SOURCE src/imaging/raw_preview.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${IPPVIEW_M1_CORE}")
+set_property(SOURCE src/imaging/raw_preview.cpp src/imaging/photoshop.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${IPPVIEW_M1_CORE}")
 target_include_directories(ippview PRIVATE "${IPPVIEW_EXTENDED_INCLUDE}" "${IPPVIEW_TEXTURE_INCLUDE}")
 target_compile_definitions(ippview PRIVATE IPPVIEW_EXTENDED_CODECS)
 target_link_libraries(ippview PRIVATE "${IPPVIEW_TEXTURE}" gdiplus)

@@ -212,10 +212,16 @@ bool safeRead(HANDLE file, void* data, size_t size) {
     return ReadFile(file, data, static_cast<DWORD>(size), &read, nullptr) && read == size;
 }
 
-bool hashRecord(Record record, const PixelBuffer& pixels, Digest& result) {
+// Keep non-Photoshop records byte-compatible. Only PSD/PSB previews carry this extra block.
+size_t metadataSize(const Record& record) {
+    return record.photoshop ? sizeof(PhotoshopInfo) : 0;
+}
+
+bool hashRecord(Record record, const PhotoshopInfo& info, const PixelBuffer& pixels, Digest& result) {
     record.dataHash = {};
     Hash hash;
     hash.add(record);
+    if (record.photoshop) hash.add(info);
     hash.bytes(pixels.bgra.data(), pixels.bgra.size());
     if (const auto& linear = pixels.linear) hash.bytes(linear->rgba.data(), linear->rgba.size() * 2);
     return hash.finish(result);
@@ -243,7 +249,7 @@ bool readRecord(const DiskCacheOptions& options, const DiskCacheKey& key, PixelB
         (hdrTransfer && (!linearCount || !(record.linearFlags & 1) || (hdrTransfer != 16 && hdrTransfer != 18))) ||
         !std::isfinite(record.peakNits) ||
         (linearCount && record.peakNits <= 0) ||
-        static_cast<std::uint64_t>(size.QuadPart) != sizeof(record) + count * 4 + linearCount * 8) return false;
+        static_cast<std::uint64_t>(size.QuadPart) != sizeof(record) + metadataSize(record) + count * 4 + linearCount * 8) return false;
     if (image && (!record.sourceWidth || !record.sourceHeight || !record.pages ||
         record.orientation < 1 || record.orientation > 8 ||
         (record.decoder >= static_cast<unsigned>(RegionDecoder::Memory) &&
@@ -255,6 +261,9 @@ bool readRecord(const DiskCacheOptions& options, const DiskCacheKey& key, PixelB
         record.animation > static_cast<unsigned>(AnimationFormat::Ani) || record.animationFrames > 1 ||
         record.width > record.sourceWidth || record.height > record.sourceHeight ||
         record.backend[std::size(record.backend) - 1] != L'\0')) return false;
+    PhotoshopInfo info{};
+    if (record.photoshop && (!image || !safeRead(file.get(), &info, sizeof(info)) ||
+        (info.version != 1 && info.version != 2))) return false;
     PixelBuffer pixels{record.width, record.height, {}};
     pixels.bgra.resize(static_cast<size_t>(count * 4));
     if (!safeRead(file.get(), pixels.bgra.data(), pixels.bgra.size())) return false;
@@ -271,7 +280,7 @@ bool readRecord(const DiskCacheOptions& options, const DiskCacheKey& key, PixelB
         pixels.linear = std::move(linear);
     }
     Digest checksum{};
-    if (!hashRecord(record, pixels, checksum) || checksum != record.dataHash || !unchanged(key)) return false;
+    if (!hashRecord(record, info, pixels, checksum) || checksum != record.dataHash || !unchanged(key)) return false;
     if (image) {
         std::error_code error;
         image->modified = fs::last_write_time(key.source, error);
@@ -283,6 +292,7 @@ bool readRecord(const DiskCacheOptions& options, const DiskCacheKey& key, PixelB
         image->exifOrientation = record.orientation;
         image->regionDecoder = static_cast<RegionDecoder>(record.decoder);
         image->rawSource = static_cast<RawSource>(record.raw);
+        image->photoshopInfo = info;
         image->photoshopSource = static_cast<PhotoshopSource>(record.photoshop);
         image->documentWidth = record.documentWidth;
         image->documentHeight = record.documentHeight;
@@ -358,7 +368,7 @@ bool fillRecord(Record& record, const DiskCacheWrite& request) {
                              (linear->hdrTransfer << 2);
         record.peakNits = linear->peakNits;
     }
-    return hashRecord(record, pixels, record.dataHash);
+    return hashRecord(record, image ? image->photoshopInfo : PhotoshopInfo{}, pixels, record.dataHash);
 }
 
 } // namespace
@@ -370,7 +380,7 @@ DiskCacheOptions diskCacheOptions(const fs::path& chosenFolder, const fs::path& 
 }
 
 std::optional<DiskCacheKey> diskPreviewKey(const DecodeRequest& r) {
-    if (!r.diskOptions || r.archive || r.jpegQuickOnly || !r.maxWidth || !r.maxHeight) return {};
+    if (!r.diskOptions || r.archive || r.jpegQuickOnly || r.photoshopQuickOnly || !r.maxWidth || !r.maxHeight) return {};
     const auto extension = r.path.extension();
     if (_wcsicmp(extension.c_str(), L".svg") == 0 || _wcsicmp(extension.c_str(), L".svgz") == 0) return {};
     unsigned previewKind = isRawPath(r.path) ? 5 : sameImageExtension(L".jxl", extension.native()) ? 6 : 1;
@@ -383,6 +393,8 @@ std::optional<DiskCacheKey> diskPreviewKey(const DecodeRequest& r) {
                             sameImageExtension(L".avif", extension.native())))
         previewKind = r.deferGainMap ? 9 : 7;
     else if (r.advancedColor && previewKind == 6) previewKind = 10;
+    if (sameImageExtension(L".psd", extension.native()) || sameImageExtension(L".psb", extension.native()))
+        previewKind = 11;
     return makeKey(r.path, std::array{previewKind, r.maxWidth, r.maxHeight, r.page, static_cast<unsigned>(r.autoExif),
         r.jpegFitWidth, r.jpegFitHeight, static_cast<unsigned>(r.jpegResizeQuickPreview),
         static_cast<unsigned>(r.rawMode), static_cast<unsigned>(r.embeddedIcc), static_cast<unsigned>(r.advancedColor),
@@ -446,7 +458,7 @@ bool writeDiskCache(const DiskCacheWrite& request, const std::atomic<std::uint64
     if (!lock) return false;
     const auto destination = recordPath(request.options, *request.key);
     const auto& pixels = *request.pixels;
-    const auto bytes = sizeof(record) + pixels.bgra.size() + (pixels.linear ? pixels.linear->rgba.size() * 2 : 0);
+    const auto bytes = sizeof(record) + metadataSize(record) + pixels.bgra.size() + (pixels.linear ? pixels.linear->rgba.size() * 2 : 0);
     // The caller already tried reading the destination. Replacing it also repairs
     // corrupt or incomplete records and never exposes a partially written record.
     const auto attrs = GetFileAttributesW(destination.c_str());
@@ -469,7 +481,9 @@ bool writeDiskCache(const DiskCacheWrite& request, const std::atomic<std::uint64
         }
         return true;
     };
-    const bool ready = write(&record, sizeof(record)) && write(pixels.bgra.data(), pixels.bgra.size()) &&
+    const bool ready = write(&record, sizeof(record)) &&
+        (!record.photoshop || write(&request.image->photoshopInfo, metadataSize(record))) &&
+        write(pixels.bgra.data(), pixels.bgra.size()) &&
         (!pixels.linear || write(pixels.linear->rgba.data(), pixels.linear->rgba.size() * 2));
     file.reset();
     if (ready && current() && unchanged(*request.key) && MoveFileExW(temporary.c_str(), destination.c_str(), 0)) return true;

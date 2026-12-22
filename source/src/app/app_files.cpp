@@ -190,10 +190,33 @@ void App::info() {
     if (image_.photoshopSource != PhotoshopSource::None || image_.rawSource != RawSource::None) {
         details.file.push_back({L"文档尺寸", image_.documentWidth && image_.documentHeight
             ? dimensions(image_.documentWidth, image_.documentHeight) : tr(L"未知")});
-        if (image_.photoshopSource != PhotoshopSource::None)
+        if (image_.photoshopSource != PhotoshopSource::None) {
             details.file.push_back({L"像素来源", tr(image_.photoshopSource == PhotoshopSource::Composite ? L"合成图" :
                 image_.photoshopSource == PhotoshopSource::Layers ? L"栅格图层" : L"文档缩略图")});
-        else {
+            const auto& info = image_.photoshopInfo;
+            const auto mode = [id = info.mode]() -> const wchar_t* {
+                switch (id) {
+                case 0: return tr(L"位图");
+                case 1: return tr(L"灰度");
+                case 2: return tr(L"索引色");
+                case 3: return L"RGB";
+                case 4: return L"CMYK";
+                case 7: return tr(L"多通道");
+                case 8: return tr(L"双色调");
+                case 9: return L"Lab";
+                default: return tr(L"未知");
+                }
+            }();
+            details.file.push_back({L"文档颜色", std::wstring(mode) + L" · " + std::to_wstring(info.bits) +
+                L" bit × " + std::to_wstring(info.channels)});
+            details.file.push_back({L"图层记录", std::to_wstring(info.layers)});
+            constexpr const wchar_t* compressions[]{L"Raw", L"RLE (PackBits)", L"ZIP", L"ZIP + Prediction"};
+            if (info.compression < std::size(compressions))
+                details.file.push_back({L"合成图压缩", compressions[info.compression]});
+            if (info.dpiX && info.dpiY)
+                details.file.push_back({L"文档分辨率", std::to_wstring(info.dpiX) + L" × " +
+                    std::to_wstring(info.dpiY) + L" ppi"});
+        } else {
             details.file.push_back({L"RAW 请求", tr(!activeArchive_ && prefs_.rawFull ? L"请求完整解码" : L"优先内嵌预览")});
             details.file.push_back({L"RAW 来源", tr(image_.rawSource == RawSource::Embedded ? L"相机内嵌预览" :
                 image_.rawSource == RawSource::Full ? L"传感器完整解码" : L"来源未核实，仅供预览")});

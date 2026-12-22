@@ -74,7 +74,12 @@ void App::showFirstFrame(const DecodedPreview& decoded, bool allowAlpha) {
         (decoded.image.alpha && !allowAlpha) ||
         decoded.image.animationFrames >= 2 ||
         (view_.mode != ZoomMode::Fit && !reading()) || view_.turns || view_.flipX || view_.flipY) return;
-    const Point imageSize{static_cast<float>(decoded.image.width), static_cast<float>(decoded.image.height)};
+    // Fit uses a 100% ceiling. Lay out the temporary PSD thumbnail at the
+    // document bounds so the first frame and the arriving composite coincide.
+    const auto& image = decoded.image;
+    const bool quickDocument = quickFitPreview_ && image.photoshopSource == PhotoshopSource::Thumbnail;
+    const Point imageSize{static_cast<float>(quickDocument ? image.documentWidth : image.width),
+                          static_cast<float>(quickDocument ? image.documentHeight : image.height)};
     const auto raster = pixelBounds(view_.bounds(canvasSize(), imageSize));
     auto surface = decoded.pixels;
     if (decoded.startupFit && view_.mode == ZoomMode::Fit && !prefs_.pixels &&

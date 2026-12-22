@@ -116,6 +116,12 @@ int probe(const fs::path& file, const ProbeOptions& options) {
                 reinterpret_cast<const char*>(name.c_str()));
     }
     if (options.source) {
+        if (image.photoshopSource != PhotoshopSource::None) {
+            const auto& ps = image.photoshopInfo;
+            fprintf(report, "photoshopVersion=%u\nphotoshopMode=%u\nphotoshopBits=%u\nphotoshopChannels=%u\n"
+                            "photoshopLayers=%u\nphotoshopCompression=%u\nphotoshopDpiX=%u\nphotoshopDpiY=%u\n",
+                    ps.version, ps.mode, ps.bits, ps.channels, ps.layers, ps.compression, ps.dpiX, ps.dpiY);
+        }
         const auto description = fs::path(result.error).u8string();
         fprintf(report, "rawMode=%d\nphotoshopSource=%d\ndocumentWidth=%u\ndocumentHeight=%u\npreviewOnly=%d\n"
                         "detectedExtension=%ls\nerror=%s\n", static_cast<int>(request.rawMode),

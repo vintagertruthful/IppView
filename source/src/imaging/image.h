@@ -91,6 +91,11 @@ struct DetailRegion {
 
 inline constexpr wchar_t ippStillSequenceBackend[] = L"IppStill (sequence)";
 
+struct PhotoshopInfo {
+    std::uint16_t version{}, mode{}, bits{}, channels{}, layers{}, compression{0xffff};
+    std::uint16_t dpiX{}, dpiY{};
+};
+
 struct Image {
     // The view and detail coordinates refer to available source pixels, never a thumbnail's parent canvas.
     unsigned width{};
@@ -111,6 +116,7 @@ struct Image {
     std::wstring backend, detectedExtension;
     RawSource rawSource{};
     PhotoshopSource photoshopSource{};
+    PhotoshopInfo photoshopInfo{};
     unsigned documentWidth{}, documentHeight{}; // Both zero when no document dimensions were verified.
     bool previewOnly() const {
         return scaledOnly || rawSource == RawSource::Embedded || rawSource == RawSource::Unverified ||
@@ -158,6 +164,7 @@ struct DecodeRequest {
     bool measureTiming{};
     bool jpegResizeQuickPreview{};
     bool jpegQuickOnly{};
+    bool photoshopQuickOnly{};
     RawMode rawMode{};
     bool embeddedIcc{true};
     bool advancedColor{};

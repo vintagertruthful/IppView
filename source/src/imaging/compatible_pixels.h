@@ -26,12 +26,15 @@ struct CompatiblePixels {
     }
 
     unsigned w{}, h{}, pages{1};
-    bool alpha{}, managed{}, hdr{};
+    bool alpha{}, managed{}, hdr{}, hasEmbeddedIcc{};
     WICPixelFormatGUID format{GUID_WICPixelFormat32bppBGRA};
     std::vector<std::uint8_t> bgra;
     std::vector<std::uint8_t> icc;
     std::shared_ptr<const LinearPixels> linear;
 };
+
+bool finishCompatiblePicture(CompatiblePixels& pixels, const DecodeRequest& request, Image& image,
+                             std::optional<PixelAlpha> full, const wchar_t* backend);
 
 bool readNetworkPreview(std::span<const std::uint8_t> bytes, bool mng, const DecodeRequest& request, Image& image);
 

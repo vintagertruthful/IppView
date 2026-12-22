@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(IppView VERSION 0.5.10 LANGUAGES C CXX RC)
+project(IppView VERSION 0.5.11 LANGUAGES C CXX RC)
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     message(FATAL_ERROR "IppView development builds require the x64 MSVC toolchain.")
 endif()
@@ -90,6 +90,7 @@ add_executable(ippview WIN32
     src/ui/editor_exit.rc
     src/imaging/codec_loader.cpp
     src/imaging/compatible_image.cpp
+    src/imaging/photoshop.cpp
     src/windows/file_associations.cpp
     src/imaging/gif.cpp
     src/imaging/icc_linear.cpp

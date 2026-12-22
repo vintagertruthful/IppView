@@ -549,6 +549,19 @@ void App::submitForeground(PreviewRequest foreground, bool preserveView) {
     if (!foreground.cached && firstFrame_ && !renderer_->ready() && !renderer_->hasDisplayProfile() &&
         !preserveView && !borderless_ && !prefs_.pixels && graphicsPreference_ != GraphicsPreference::Warp)
         foreground.startupCanvas = canvasSize();
+    const auto startQuick = [&](bool photoshop) {
+        try {
+            if (!quickImages_) quickImages_ = std::make_unique<ImageWorker>(window, quickImageReady, decodePreview);
+            auto quick = foreground;
+            quick.decode.jpegQuickOnly = !photoshop;
+            quick.decode.photoshopQuickOnly = photoshop;
+            quickImages_->submit(std::move(quick));
+            handoff_.startQuick();
+            return true;
+        } catch (const std::exception&) {
+            return false; // The foreground worker can still produce the complete preview.
+        }
+    };
     if (!foreground.cached && firstFrame_ && !jpegQuarterPreview_ && !renderer_->ready() && !renderer_->hasDisplayProfile() &&
         !preserveView && !borderless_ && deferGraphicsForPreview() && jpegExtension(current_.extension().native())) {
         const auto size = canvasSize();
@@ -556,20 +569,16 @@ void App::submitForeground(PreviewRequest foreground, bool preserveView) {
         foreground.decode.jpegFitHeight = static_cast<unsigned>(size.y);
         foreground.decode.jpegResizeQuickPreview = !prefs_.pixels;
         foreground.quickFit = true;
-        if (!limitedCpu_) {
-            try {
-                if (!quickImages_) quickImages_ = std::make_unique<ImageWorker>(window, quickImageReady, decodePreview);
-                auto quick = foreground;
-                quick.decode.jpegQuickOnly = true;
-                quickImages_->submit(std::move(quick));
-                handoff_.startQuick();
-                foreground.decode.jpegFitWidth = foreground.decode.jpegFitHeight = 0;
-                foreground.decode.jpegResizeQuickPreview = false;
-                foreground.quickFit = false;
-            } catch (const std::exception&) {
-                // Keep the sequential first-frame path when a second worker is unavailable.
-            }
+        if (!limitedCpu_ && startQuick(false)) {
+            foreground.decode.jpegFitWidth = foreground.decode.jpegFitHeight = 0;
+            foreground.decode.jpegResizeQuickPreview = false;
+            foreground.quickFit = false;
         }
+    } else if (!foreground.cached && firstFrame_ && !preserveView && !borderless_ && !prefs_.pixels &&
+               !foreground.decode.archive && !foreground.decode.page && graphicsPreference_ != GraphicsPreference::Warp &&
+               !renderer_->ready() && !renderer_->hasDisplayProfile()) {
+        const auto ext = current_.extension();
+        if (!_wcsicmp(ext.c_str(), L".psd") || !_wcsicmp(ext.c_str(), L".psb")) startQuick(true);
     }
     const bool tryCachedPng = !foreground.cached && firstFrame_ && !preserveView && !borderless_ &&
         !prefs_.pixels && foreground.decode.page == 0 && graphicsPreference_ != GraphicsPreference::Warp &&
@@ -736,10 +745,12 @@ void App::showQuickImage(DecodedPreview preview) {
 void App::applyQuickImage() {
     auto completed = quickImages_->take();
     if (!completed) return;
-    if (!completed->first.decode.jpegQuickOnly) return applyGainMap(*completed);
+    const auto& request = completed->first.decode;
+    if (!request.jpegQuickOnly && !request.photoshopQuickOnly) return applyGainMap(*completed);
     if (!handoff_.quickPending()) return;
     handoff_.finishQuick();
-    if (completed->second.pixels && completed->second.image.quarterJpegPreview)
+    if (completed->second.pixels && (completed->second.image.quarterJpegPreview ||
+        (request.photoshopQuickOnly && completed->second.image.photoshopSource == PhotoshopSource::Thumbnail)))
         showQuickImage(std::move(completed->second));
     if (auto failed = handoff_.takeFailure())
         completeImage(std::move(*failed));
@@ -914,7 +925,8 @@ void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
         } else if (graphicsAvailable && renderer_->setImage(*result.pixels)) {
             if (result.startupFit && firstFramePixels_ == result.startupFit && view_.mode == ZoomMode::Fit && !prefs_.pixels)
                 renderer_->setFitImage(*result.startupFit, view_.bounds(canvasSize(), imageSize()));
-            else if (quickFitWidth_ && firstFramePixels_ && firstFramePixels_ != result.pixels &&
+            else if (image_.photoshopSource == PhotoshopSource::None && quickFitWidth_ &&
+                firstFramePixels_ && firstFramePixels_ != result.pixels &&
                 view_.mode == ZoomMode::Fit && !prefs_.pixels)
                 renderer_->setFitImage(*firstFramePixels_, view_.bounds(canvasSize(), imageSize()));
             navigator_->setThumbnail(*result.pixels);

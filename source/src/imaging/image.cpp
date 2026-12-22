@@ -2941,7 +2941,9 @@ DecodeResult decode(const DecodeRequest& request, const std::atomic<std::uint64_
                 return outOfMemory();
             }
             image.preview = {};
-            if (cancelled() || !result.error.empty()) return finish();
+            if (cancelled() || request.photoshopQuickOnly || !result.error.empty()) return finish();
+            if (image.photoshopInfo.version)
+                return correctOrFail(L"无法还原此设计稿，也未找到可用缩略图。请在 Photoshop 中开启最大兼容性后另存副本。");
             return correctOrFail(L"无法解码此图片的编码变体，或文件数据不完整。");
         }
 #ifdef IPPVIEW_EXTENDED_CODECS
