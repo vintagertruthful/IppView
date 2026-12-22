@@ -134,7 +134,10 @@ bool psdPlane(Bytes bytes, PsdBox box, PsdBox crop, unsigned countBytes,
         Bytes row;
         if (compression == 0) row = raw.take(w);
         else if (compression == 1) {
-            if (!unpackBits({raw.take(lengths.be(countBytes))}, expanded)) return false;
+            const auto encoded = raw.take(lengths.be(countBytes));
+            if (!raw.valid || !lengths.valid) return false;
+            if (area.empty() || y < area.top || y >= area.bottom) continue;
+            if (!unpackBits({encoded}, expanded)) return false;
             row = expanded;
         }
 #ifdef IPPVIEW_STREAM_CODECS
@@ -190,8 +193,8 @@ struct PsdSurface {
     }
 };
 
-bool photoshopLayers(const PhotoshopDocument& doc, CompatiblePixels& image, const auto& cancelled) {
-    const PsdBox canvas{0, 0, doc.height, doc.width};
+bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatiblePixels& image, const auto& cancelled) {
+    const PsdBox canvas{area.y, area.x, area.y + area.height, area.x + area.width};
     const auto count = doc.info.layers;
     if (doc.info.channels < 3 || doc.info.bits != 8 || doc.info.mode != 3 || !count || count > 256 ||
         canvas.pixels() > compatiblePixelLimit) return false;
@@ -318,8 +321,8 @@ bool photoshopLayers(const PhotoshopDocument& doc, CompatiblePixels& image, cons
         if ((i & 65535) == 3 && cancelled()) return false;
         if (result.bgra[i] != 255) { alpha = true; break; }
     }
-    image.w = doc.width;
-    image.h = doc.height;
+    image.w = area.width;
+    image.h = area.height;
     image.alpha = alpha;
     image.bgra = std::move(result.bgra);
     const auto profile = doc.profile;

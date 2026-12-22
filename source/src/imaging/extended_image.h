@@ -31,7 +31,7 @@ struct ExternalPixels {
 };
 
 bool copyExternalPixels(const ExternalPixels& pixels, const DecodeRequest& request, Image& image,
-                        std::optional<PixelAlpha> full = {});
+                        std::optional<PixelAlpha> full = {}, bool region = false);
 bool readEmbeddedJpeg(std::span<std::uint8_t> jpeg, unsigned orientation, const DecodeRequest& request, Image& image);
 bool readEmbeddedPng(std::span<const std::uint8_t> png, const DecodeRequest& request, Image& image);
 #if defined(IPPVIEW_SYSTEM_CODECS) && defined(IPPVIEW_EXTENDED_CODECS)

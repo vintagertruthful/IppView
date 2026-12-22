@@ -25,6 +25,15 @@ std::array<unsigned, 2> orientedSourcePixel(unsigned x, unsigned y, unsigned wid
 unsigned sampleCenter(unsigned index, unsigned source, unsigned dest);
 std::shared_ptr<const LinearPixels> orientLinear(std::shared_ptr<const LinearPixels> pixels, unsigned orientation);
 
+// Region requests already have a bounded output grid. Keep the linear plane
+// aligned with the SDR pixels instead of applying the whole-image budget again.
+inline std::pair<unsigned, unsigned> linearRasterSize(unsigned w, unsigned h, const DecodeRequest& request) {
+    if (!request.exactPreviewSize) return linearPreviewSize(w, h, request.maxWidth, request.maxHeight);
+    if (request.maxWidth > w || request.maxHeight > h ||
+        static_cast<std::uint64_t>(request.maxWidth) * request.maxHeight > nativeRegionByteLimit / 4) return {};
+    return {request.maxWidth, request.maxHeight};
+}
+
 template<class Sample>
 std::shared_ptr<const LinearPixels> makeLinearPreview(unsigned width, unsigned height, unsigned orientation,
                                                       const DecodeRequest& request, bool hdr, Sample sample,
@@ -33,7 +42,7 @@ std::shared_ptr<const LinearPixels> makeLinearPreview(unsigned width, unsigned h
     try {
         const bool transposed = orientation >= 5;
         const unsigned displayW = transposed ? height : width, displayH = transposed ? width : height;
-        const auto [w, h] = linearPreviewSize(displayW, displayH, request.maxWidth, request.maxHeight);
+        const auto [w, h] = linearRasterSize(displayW, displayH, request);
         if (!w || !h) return {};
         auto out = std::make_shared<LinearPixels>();
         out->width = w;

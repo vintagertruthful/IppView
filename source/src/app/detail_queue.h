@@ -58,7 +58,7 @@ struct DetailTiming {
 }
 
 [[nodiscard]] inline bool supportsLinearDetail(const Image& image) {
-    return image.regionDecoder == RegionDecoder::IppStill ||
+    return image.regionDecoder == RegionDecoder::IppStill || image.regionDecoder == RegionDecoder::Photoshop ||
            (image.regionDecoder == RegionDecoder::Png && image.decodedColor) ||
            ((image.regionDecoder == RegionDecoder::TiffBlocks || image.regionDecoder == RegionDecoder::Jpeg) &&
             image.toneMapped);

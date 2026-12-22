@@ -250,9 +250,14 @@ bool readRecord(const DiskCacheOptions& options, const DiskCacheKey& key, PixelB
         !std::isfinite(record.peakNits) ||
         (linearCount && record.peakNits <= 0) ||
         static_cast<std::uint64_t>(size.QuadPart) != sizeof(record) + metadataSize(record) + count * 4 + linearCount * 8) return false;
+    const bool photoshop = record.decoder == static_cast<unsigned>(RegionDecoder::Photoshop);
+    if (photoshop && (!image || record.documentWidth != record.sourceWidth ||
+        record.documentHeight != record.sourceHeight ||
+        (record.photoshop != static_cast<unsigned>(PhotoshopSource::Composite) &&
+         record.photoshop != static_cast<unsigned>(PhotoshopSource::Layers)))) return false;
     if (image && (!record.sourceWidth || !record.sourceHeight || !record.pages ||
         record.orientation < 1 || record.orientation > 8 ||
-        (record.decoder >= static_cast<unsigned>(RegionDecoder::Memory) &&
+        (!photoshop && record.decoder >= static_cast<unsigned>(RegionDecoder::Memory) &&
          (record.decoder != static_cast<unsigned>(RegionDecoder::Rows) || record.raw ||
           !sameImageExtension(L".jxl", key.source.extension().native()))) ||
         record.raw > static_cast<unsigned>(RawSource::Unverified) || record.imageFlags > 255 ||
@@ -263,7 +268,7 @@ bool readRecord(const DiskCacheOptions& options, const DiskCacheKey& key, PixelB
         record.backend[std::size(record.backend) - 1] != L'\0')) return false;
     PhotoshopInfo info{};
     if (record.photoshop && (!image || !safeRead(file.get(), &info, sizeof(info)) ||
-        (info.version != 1 && info.version != 2))) return false;
+        (info.version != 1 && info.version != 2) || info.whiteMatte > 1)) return false;
     PixelBuffer pixels{record.width, record.height, {}};
     pixels.bgra.resize(static_cast<size_t>(count * 4));
     if (!safeRead(file.get(), pixels.bgra.data(), pixels.bgra.size())) return false;
@@ -394,7 +399,7 @@ std::optional<DiskCacheKey> diskPreviewKey(const DecodeRequest& r) {
         previewKind = r.deferGainMap ? 9 : 7;
     else if (r.advancedColor && previewKind == 6) previewKind = 10;
     if (sameImageExtension(L".psd", extension.native()) || sameImageExtension(L".psb", extension.native()))
-        previewKind = 11;
+        previewKind = 12; // PSD/PSB previews with source-resolution region support.
     return makeKey(r.path, std::array{previewKind, r.maxWidth, r.maxHeight, r.page, static_cast<unsigned>(r.autoExif),
         r.jpegFitWidth, r.jpegFitHeight, static_cast<unsigned>(r.jpegResizeQuickPreview),
         static_cast<unsigned>(r.rawMode), static_cast<unsigned>(r.embeddedIcc), static_cast<unsigned>(r.advancedColor),

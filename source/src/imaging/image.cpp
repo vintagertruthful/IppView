@@ -11,6 +11,7 @@
 #include "raw_decode.h"
 #include "native_rows.h"
 #include "compatible_image.h"
+#include "photoshop.h"
 #include "animation.h"
 #include "tiff.h"
 #include "stream_decode.h"
@@ -1417,7 +1418,7 @@ PixelBuffer copyFullPicture(IWICImagingFactory* factory, ComPtr<IWICBitmapSource
 } // namespace
 
 bool copyExternalPixels(const ExternalPixels& pixels, const DecodeRequest& request, Image& image,
-                        std::optional<PixelAlpha> full) {
+                        std::optional<PixelAlpha> full, bool region) {
     const auto bytes = static_cast<std::uint64_t>(pixels.stride) * pixels.height;
     if (bytes > UINT_MAX || pixels.orientation < 1 || pixels.orientation > 8) return false;
     auto factory = externalFactory();
@@ -1432,12 +1433,13 @@ bool copyExternalPixels(const ExternalPixels& pixels, const DecodeRequest& reque
         image.preview = copyFullPicture(factory.Get(), bitmap, request.embeddedIcc ? profile.Get() : nullptr, *full);
         return !image.preview.bgra.empty();
     }
-    const bool result = copyExternalSource(factory.Get(), bitmap, profile.Get(), pixels.orientation, request, image);
+    const bool result = copyExternalSource(factory.Get(), bitmap, profile.Get(), pixels.orientation, request, image,
+                                           region ? nativeRegionByteLimit : previewByteLimit);
     if (result) {
         image.hasEmbeddedIcc = !pixels.icc.empty();
         image.preview.linear = readLinearProfile(pixels, request);
         if (!image.preview.linear)
-            image.preview.linear = readLinearProfile(factory.Get(), bitmap.Get(), profile.Get(), pixels.orientation, request);
+            image.preview.linear = readLinearProfile(factory.Get(), bitmap.Get(), profile.Get(), pixels.orientation, request, region);
     }
     return result;
 }
@@ -3439,7 +3441,8 @@ RegionResult readImageRegion(const RegionRequest& request, const std::atomic<std
     sized.outputHeight = request.outputHeight ? request.outputHeight : r.height;
     static_assert(nativeRegionByteLimit == IPPVIEW_NATIVE_REGION_BYTE_LIMIT);
     const bool svg = sized.decoder == RegionDecoder::Svg;
-    const auto byteLimit = svg || (sized.outputWidth == r.width && sized.outputHeight == r.height)
+    const auto byteLimit = svg || sized.decoder == RegionDecoder::Photoshop ||
+        (sized.outputWidth == r.width && sized.outputHeight == r.height)
         ? nativeRegionByteLimit : regionByteLimit;
     if ((!svg && (sized.outputWidth > r.width || sized.outputHeight > r.height)) ||
         sized.outputHeight > byteLimit / 4 / sized.outputWidth) return {};
@@ -3480,7 +3483,8 @@ RegionResult readImageRegion(const RegionRequest& request, const std::atomic<std
         sized.memorySource = std::make_shared<PixelBuffer>(readWebtoonPixels(sized, latest));
         return finish(readMemoryRegion(sized, latest));
     }
-    if (request.decoder == RegionDecoder::Bmp) result.pixels = readBmpRegion(sized, latest);
+    if (request.decoder == RegionDecoder::Photoshop) result.pixels = readPhotoshopRegion(sized, latest);
+    else if (request.decoder == RegionDecoder::Bmp) result.pixels = readBmpRegion(sized, latest);
     else if (request.decoder == RegionDecoder::Tiff) result.pixels = readTiffRegion(sized, latest);
 #ifdef IPPVIEW_TIFF_BLOCKS
     else if (request.decoder == RegionDecoder::TiffBlocks) result.pixels = readTiffBlockRegion(sized, latest);

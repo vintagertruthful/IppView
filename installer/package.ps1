@@ -7,7 +7,7 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../release')
 )
 $ErrorActionPreference = 'Stop'
-$version = '0.5.11'
+$version = '0.5.12'
 $box = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $build = (Resolve-Path -LiteralPath (Join-Path $BuildDirectory $Edition)).Path
 $cache = Join-Path $build 'app-x64/CMakeCache.txt'

@@ -275,9 +275,10 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
     }
     const bool approachingPreviewLimit = view_.mode == ZoomMode::Manual && scale * (1.0f + prefs_.wheelZoomPercent / 100.0f) >= density;
     const bool svg = image_.regionDecoder == RegionDecoder::Svg;
+    const bool photoshop = image_.regionDecoder == RegionDecoder::Photoshop;
     const bool ippStill = image_.regionDecoder == RegionDecoder::IppStill;
     if (svg ? scale <= density * 1.02f :
-        (density >= 1 || (scale < 1 && scale <= density * 1.12f && !approachingPreviewLimit))) {
+        (density >= 1 || (scale < 1 && scale <= density * (photoshop ? 1.0f : 1.12f) && !approachingPreviewLimit))) {
         clearDetail(ippStill && prefs_.cache != CacheMode::Disabled);
         return;
     }
@@ -299,7 +300,7 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
     const auto idlePadding = png && scale < 1 ? 0u : 96u;
     const auto padding = moving ? static_cast<unsigned>(std::clamp(128.f / scale, 96.f, 512.f)) : idlePadding;
     const auto headroom = png && prefs_.cache == CacheMode::Memory && (!moving || cachedView) ? 1.18 : detailHeadroom;
-    auto requested = svg ? planSvgDetail(visible, scale, allowLarge && !moving) :
+    auto requested = svg ? planViewportDetail(visible, scale, allowLarge && !moving) :
         planDetail(visible, image_.width, image_.height, scale, padding, headroom, moving);
     // With a retained SDR source, one native crop is cheaper than repeatedly
     // resampling overlapping rectangles as the wheel or pointer moves.
@@ -328,13 +329,17 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
         ahead.source = panAhead(ahead.source, visible, *previous, image_.width, image_.height);
         if (!cachedView || image_.hasCachedPngRegion(ahead.source)) requested = ahead;
     }
-    const DetailRegion nativeView{visible, visible.width, visible.height};
-    if (!svg && !moving && allowLarge && scale >= 1 && !requested.native() &&
-        fitsDetail(visible.width, visible.height, nativeRegionByteLimit / 4)) {
+    // A settled 4K viewport can need more than the normal 16 MiB even below
+    // 100%. Drop the pan margins before spending the larger texture budget.
+    const bool needNative = scale >= 1 && fitsDetail(visible.width, visible.height, nativeRegionByteLimit / 4);
+    if (!svg && !moving && allowLarge && !requested.native() &&
+        (needNative || (photoshop && requested.density() < scale))) {
+        const auto candidate = planViewportDetail(visible, std::min(scale, 1.0f), true);
         MEMORYSTATUSEX memory{sizeof(memory)};
-        if (GlobalMemoryStatusEx(&memory) && nativeView.bytes() * 4 <= memory.ullAvailPhys &&
-            nativeView.bytes() * 4 <= memory.ullAvailPageFile && nativeView.bytes() * 4 <= memory.ullAvailVirtual)
-            requested = nativeView;
+        if (candidate.density() > requested.density() && GlobalMemoryStatusEx(&memory) &&
+            candidate.bytes() * 4 <= memory.ullAvailPhys && candidate.bytes() * 4 <= memory.ullAvailPageFile &&
+            candidate.bytes() * 4 <= memory.ullAvailVirtual)
+            requested = candidate;
     }
     if (cachedView && requested.bytes() <= regionByteLimit && !image_.hasCachedPngRegion(requested.source))
         requested = planDetail(visible, image_.width, image_.height, scale, 0, headroom, moving);
@@ -500,6 +505,8 @@ RegionRequest App::regionRequest(ImageRegion area) const {
         .ippStillRevision = image_.ippStillRevision,
         .ippStillSingleFrame = image_.ippStillSingleFrame(),
         .heifGainMap = image_.heifGainMap,
+        .photoshopSource = image_.photoshopSource,
+        .photoshopWhiteMatte = image_.photoshopInfo.whiteMatte != 0,
     };
 }
 

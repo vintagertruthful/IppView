@@ -25,6 +25,10 @@ namespace ippview {
 namespace {
 using namespace compatible;
 
+auto cancellationCheck(const std::atomic<std::uint64_t>& latest, std::uint64_t generation) {
+    return [&latest, generation] { return latest.load(std::memory_order_relaxed) != generation; };
+}
+
 bool unpackBits(Input in, std::span<std::uint8_t> row) {
     while (!row.empty() && in.valid && !in.rest.empty()) {
         const auto kind = in.byte();
@@ -230,7 +234,7 @@ bool thumbnailPixels(Bytes resource, bool legacy, const DecodeRequest& request,
 
 bool readPhotoshop(const DecodeRequest& request, const std::atomic<std::uint64_t>& latest, Image& image,
                    Bytes memory, std::optional<PixelAlpha> full) {
-    const auto cancelled = [&] { return latest.load(std::memory_order_relaxed) != request.generation; };
+    const auto cancelled = cancellationCheck(latest, request.generation);
     if (cancelled() || request.page) return false;
     PhotoshopFile file;
     const auto bytes = memory.empty() ? file.open(request.path) : memory;
@@ -249,15 +253,21 @@ bool readPhotoshop(const DecodeRequest& request, const std::atomic<std::uint64_t
         return true;
 
     CompatiblePixels pixels;
-    const bool merged = doc.realMerged && photoshop(doc, request, pixels, full.has_value(), cancelled);
+    const ImageRegion canvas{0, 0, doc.width, doc.height};
+    const bool merged = doc.realMerged && photoshop(doc, canvas, request, pixels, full.has_value(), cancelled);
     if (!merged) {
         pixels = {};
-        if (cancelled() || !photoshopLayers(doc, pixels, cancelled)) return thumbnail();
+        if (cancelled() || !photoshopLayers(doc, canvas, pixels, cancelled)) return thumbnail();
     }
     const bool scaled = pixels.w != doc.width || pixels.h != doc.height;
     const auto backend = merged ? L"IppView PSD/PSB" : L"IppView PSD/PSB (raster layers)";
     if (cancelled() || (scaled && full)) return false;
     if (!finishCompatiblePicture(pixels, request, image, full, backend)) return thumbnail();
+    image.photoshopInfo.whiteMatte = doc.info.whiteMatte;
+    const auto& linear = image.preview.linear;
+    if (!full && (image.preview.width < doc.width || image.preview.height < doc.height ||
+                  (linear && (linear->width < doc.width || linear->height < doc.height))))
+        image.regionDecoder = RegionDecoder::Photoshop;
     image.photoshopSource = merged ? PhotoshopSource::Composite : PhotoshopSource::Layers;
     if (scaled) {
         image.width = doc.width;
@@ -265,5 +275,42 @@ bool readPhotoshop(const DecodeRequest& request, const std::atomic<std::uint64_t
         image.scaledOnly = true;
     }
     return !cancelled();
+}
+
+PixelBuffer readPhotoshopRegion(const RegionRequest& request, const std::atomic<std::uint64_t>& latest) {
+    const auto cancelled = cancellationCheck(latest, request.generation);
+    if (cancelled() || request.page || request.archiveTemp) return {};
+    PhotoshopFile file;
+    const auto bytes = request.archiveData ? Bytes{*request.archiveData} : file.open(request.path);
+    PhotoshopDocument doc;
+    if (bytes.size() != request.fileBytes || !doc.parse({bytes}, false) ||
+        doc.width != request.width || doc.height != request.height || cancelled()) return {};
+
+    DecodeRequest settings{.maxWidth = request.outputWidth, .maxHeight = request.outputHeight,
+                           .generation = request.generation, .embeddedIcc = request.embeddedIcc,
+                           .advancedColor = request.advancedColor, .exactPreviewSize = true};
+    CompatiblePixels pixels;
+    // A damaged composite may have fallen back to layers. A crop must never
+    // switch pixel sources, even if the damaged rows are outside this view.
+    switch (request.photoshopSource) {
+    case PhotoshopSource::Composite:
+        if (!doc.realMerged || !photoshop(doc, request.region, settings, pixels, false, cancelled,
+                                          request.photoshopWhiteMatte)) return {};
+        break;
+    case PhotoshopSource::Layers:
+        if (!photoshopLayers(doc, request.region, pixels, cancelled)) return {};
+        break;
+    default: return {};
+    }
+    if (cancelled()) return {};
+    if (!pixels.alpha && pixels.icc.empty() && pixels.format == GUID_WICPixelFormat32bppBGRA &&
+        pixels.w == request.outputWidth && pixels.h == request.outputHeight)
+        return {pixels.w, pixels.h, std::move(pixels.bgra), std::move(pixels.linear)};
+
+    Image image;
+    if (!copyExternalPixels({pixels.bgra.data(), pixels.w, pixels.h, pixels.w * 4, pixels.format, pixels.icc},
+                            settings, image, {}, true) || cancelled()) return {};
+    if (pixels.linear) image.preview.linear = std::move(pixels.linear);
+    return std::move(image.preview);
 }
 } // namespace ippview

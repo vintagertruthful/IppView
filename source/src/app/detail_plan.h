@@ -112,7 +112,7 @@ inline bool detailOverlapsView(ImageRegion region, ImageRegion view) {
     return static_cast<std::uint64_t>(width) * height * 2 >= static_cast<std::uint64_t>(view.width) * view.height;
 }
 
-inline DetailRegion planSvgDetail(ImageRegion visible, float scale, bool allowLarge) {
+inline DetailRegion planViewportDetail(ImageRegion visible, float scale, bool allowLarge) {
     const auto maxPixels = static_cast<unsigned>((allowLarge ? nativeRegionByteLimit : regionByteLimit) / 4);
     const double factor = detailDensity(visible, scale, maxPixels);
     const auto width = std::clamp(static_cast<unsigned>(std::ceil(factor * visible.width)), 1u, detailMaxSide);

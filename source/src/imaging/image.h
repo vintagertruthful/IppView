@@ -34,7 +34,7 @@ inline constexpr std::uint64_t regionByteLimit = 16ull * 1024 * 1024;
 inline constexpr std::uint64_t nativeRegionByteLimit = 32ull * 1024 * 1024;
 inline constexpr std::uint64_t ippStillNativeCacheBudget = 96ull * 1024 * 1024;
 
-enum class RegionDecoder { None, Jpeg, Png, Tiff, TiffBlocks, Memory, Svg, Bmp, IppStill, Rows, Webp };
+enum class RegionDecoder { None, Jpeg, Png, Tiff, TiffBlocks, Memory, Svg, Bmp, IppStill, Rows, Webp, Photoshop };
 enum class IppStillDetailStatus { None, Ready, Budget, Unavailable };
 enum class AnimationFormat { None, Gif, Apng, Webp, Avif, Jxl, Mng, Heif, Ani };
 enum class RawMode { Embedded, Full, EmbeddedOnly };
@@ -94,6 +94,7 @@ inline constexpr wchar_t ippStillSequenceBackend[] = L"IppStill (sequence)";
 struct PhotoshopInfo {
     std::uint16_t version{}, mode{}, bits{}, channels{}, layers{}, compression{0xffff};
     std::uint16_t dpiX{}, dpiY{};
+    std::uint16_t whiteMatte{}; // Decide once for the document, never independently per tile.
 };
 
 struct Image {
@@ -239,6 +240,8 @@ struct RegionRequest {
     ImageRegion previousRegion{};
     std::shared_ptr<const PixelBuffer> previousPixels;
     bool webtoonLimited{};
+    PhotoshopSource photoshopSource{};
+    bool photoshopWhiteMatte{};
 };
 
 struct RegionResult {

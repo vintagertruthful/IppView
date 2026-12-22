@@ -66,8 +66,8 @@ void photoshopUndoPrediction(std::span<std::uint8_t> row, unsigned depth) {
     }
 }
 
-bool photoshop(const PhotoshopDocument& doc, const DecodeRequest& request, CompatiblePixels& image,
-               bool full, const auto& cancelled) {
+bool photoshop(PhotoshopDocument& doc, ImageRegion area, const DecodeRequest& request, CompatiblePixels& image,
+               bool full, const auto& cancelled, std::optional<bool> knownMatte = {}) {
     Input in{doc.composite};
     const auto version = doc.info.version;
     const std::uint64_t channels = doc.info.channels;
@@ -80,15 +80,19 @@ bool photoshop(const PhotoshopDocument& doc, const DecodeRequest& request, Compa
         channels < baseChannels || channels > 56) return false;
 
     const auto pixelLimit = depth == 32 ? 24'000'000ull : compatiblePixelLimit;
-    const bool sample = static_cast<std::uint64_t>(w) * h > pixelLimit;
-    unsigned width = w, height = h;
+    // The encoded planes use document coordinates. Only materialize the requested
+    // rectangle, even when the complete PSB exceeds the full-frame pixel budget.
+    const bool sample = static_cast<std::uint64_t>(area.width) * area.height > pixelLimit;
+    unsigned width = area.width, height = area.height;
     if (sample) {
         if (full || !request.maxWidth || !request.maxHeight) return false;
         const auto size = request.exactPreviewSize ? std::pair{request.maxWidth, request.maxHeight} :
-                          previewSize(w, h, request.maxWidth, request.maxHeight);
+                          previewSize(area.width, area.height, request.maxWidth, request.maxHeight);
         width = size.first;
         height = size.second;
-        if (width > w || height > h || static_cast<std::uint64_t>(width) * height > previewByteLimit / 4) return false;
+        const auto limit = request.exactPreviewSize ? nativeRegionByteLimit : previewByteLimit;
+        if (width > area.width || height > area.height || static_cast<std::uint64_t>(width) * height > limit / 4)
+            return false;
     }
     const auto palette = doc.palette;
     if (indexed && palette.size() < 768) return false;
@@ -96,7 +100,7 @@ bool photoshop(const PhotoshopDocument& doc, const DecodeRequest& request, Compa
     const bool mergedAlpha = channels > baseChannels && doc.mergedAlpha;
     // Photoshop mattes merged RGB against white. Some writers instead store
     // straight RGB. A sample below the white contribution rules out a matte.
-    bool whiteMatte = mergedAlpha && mode == 3 && depth != 32;
+    bool whiteMatte = knownMatte.value_or(mergedAlpha && mode == 3 && depth != 32);
     bool partial = false;
     const auto compression = doc.info.compression;
     if (!in.valid || compression > 3 || (compression == 3 && bitmap) || cancelled()) return false;
@@ -134,7 +138,7 @@ bool photoshop(const PhotoshopDocument& doc, const DecodeRequest& request, Compa
     std::vector<float> floating;
     if (depth == 32) floating.resize(static_cast<size_t>(width) * height * 4, 1);
     std::vector<unsigned> columns(sample ? width : 0);
-    for (unsigned x = 0; x < columns.size(); ++x) columns[x] = sampleCenter(x, w, width);
+    for (unsigned x = 0; x < columns.size(); ++x) columns[x] = area.x + sampleCenter(x, area.width, width);
     for (unsigned c = 0; c < channels; ++c) {
         const bool alphaChannel = c == baseChannels && mergedAlpha;
         unsigned dy = 0;
@@ -146,15 +150,15 @@ bool photoshop(const PhotoshopDocument& doc, const DecodeRequest& request, Compa
 #ifdef IPPVIEW_STREAM_CODECS
             if (zip && !compressed.row(expanded)) return false;
 #endif
-            if ((c >= baseChannels && !alphaChannel) ||
-                (sample && (dy == height || y != sampleCenter(dy, h, height)))) continue;
+            if ((c >= baseChannels && !alphaChannel) || dy == height ||
+                y != area.y + (sample ? sampleCenter(dy, area.height, height) : dy)) continue;
             if (rle && !unpackBits({encoded}, expanded)) return false;
             if (compression == 3) photoshopUndoPrediction(expanded, depth);
             const Bytes row = compression ? Bytes{expanded} : encoded;
             const auto start = static_cast<size_t>(dy++) * width;
             auto* out = image.bgra.data() + start * 4;
             for (unsigned dx = 0; dx < width; ++dx, out += 4) {
-                const unsigned x = sample ? columns[dx] : dx;
+                const unsigned x = sample ? columns[dx] : area.x + dx;
                 if (depth == 32) {
                     // ZIP prediction groups equal-significance bytes within each row.
                     unsigned bits = 0;
@@ -173,7 +177,7 @@ bool photoshop(const PhotoshopDocument& doc, const DecodeRequest& request, Compa
                 if (alphaChannel) {
                     if (whiteMatte && value != 255) {
                         partial |= value != 0;
-                        whiteMatte = std::min({out[0], out[1], out[2]}) >= 255 - value;
+                        if (!knownMatte) whiteMatte = std::min({out[0], out[1], out[2]}) >= 255 - value;
                     }
                     if (out[3]) out[3] = value;
                     image.alpha |= out[3] != 255;
@@ -194,6 +198,7 @@ bool photoshop(const PhotoshopDocument& doc, const DecodeRequest& request, Compa
 #ifdef IPPVIEW_STREAM_CODECS
     if (zip && !compressed.finish()) return false;
 #endif
+    doc.info.whiteMatte = whiteMatte;
     if (whiteMatte && partial) {
         for (unsigned y = 0; y < height; ++y) {
             if (cancelled()) return false;
@@ -201,8 +206,10 @@ bool photoshop(const PhotoshopDocument& doc, const DecodeRequest& request, Compa
             for (unsigned x = 0; x < width; ++x, p += 4) {
                 const unsigned alpha = p[3];
                 if (!alpha || alpha == 255) continue;
-                for (unsigned c = 0; c < 3; ++c)
-                    p[c] = static_cast<std::uint8_t>(((p[c] + alpha - 255) * 255 + alpha / 2) / alpha);
+                for (unsigned c = 0; c < 3; ++c) {
+                    const auto color = std::max<unsigned>(p[c], 255 - alpha) - (255 - alpha);
+                    p[c] = static_cast<std::uint8_t>((color * 255 + alpha / 2) / alpha);
+                }
             }
         }
     }

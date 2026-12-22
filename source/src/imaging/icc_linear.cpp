@@ -142,7 +142,7 @@ std::shared_ptr<const LinearPixels> readLinearProfile(const ExternalPixels& sour
         const bool transpose = source.orientation >= 5;
         const unsigned displayW = transpose ? source.height : source.width;
         const unsigned displayH = transpose ? source.width : source.height;
-        const auto [w, h] = linearPreviewSize(displayW, displayH, request.maxWidth, request.maxHeight);
+        const auto [w, h] = linearRasterSize(displayW, displayH, request);
         const unsigned step = words ? 8 : rgb ? 3 : 4;
         if (!w || !h || static_cast<std::uint64_t>(source.width) * step > source.stride) return {};
         return convertRows(transform.get(), w, h, [&](unsigned y, std::uint16_t* input) {
