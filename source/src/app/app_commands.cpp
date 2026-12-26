@@ -5,6 +5,7 @@
 #include "menu_diagnostics.h"
 #include "file_associations.h"
 #include "image_format.h"
+#include "codec_loader.h"
 #include "vision_dialogs.h"
 #include <commctrl.h>
 #include <shellapi.h>
@@ -13,6 +14,14 @@
 #include <windowsx.h>
 
 namespace ippview::viewer {
+
+bool App::hasPhotoshopFile() const {
+    if (loading_ || activeArchive_ || inWebtoon() || current_.empty()) return false;
+    if (image_.photoshopInfo.version) return true;
+    // A file without a merged image may still contain usable layers.
+    const auto extension = current_.extension();
+    return sameImageExtension(L".psd", extension.native()) || sameImageExtension(L".psb", extension.native());
+}
 
 std::optional<size_t> App::matchingRawJpegIndex() const {
     if (activeArchive_ || inWebtoon() || folder_.empty() || loading_ || selectingFolder_ || archiveScanning_ ||
@@ -108,6 +117,7 @@ void App::menu(POINT point, bool quick) {
         item(menu, WebtoonReading, tr(L"条漫连续阅读"), inWebtoon() || canStartWebtoon());
     if (prefs_.menuPaste) item(menu, PastePicture, tr(L"从剪贴板打开"));
     if (prefs_.menuImageInfo) item(menu, ImageInfo, tr(L"图片信息"), picture || !error_.empty());
+    if (hasPhotoshopFile() && photoshopLayersPresent()) item(menu, ShowPhotoshopLayers, tr(L"PSD 图层…"));
     if (!inWebtoon()) {
         if (prefs_.menuCompare) group(tr(L"对比图片"), picture || compare_.bitmap, [&](HMENU child) {
             item(child, ComparePin, tr(L"固定参考图 A"), picture);
@@ -447,6 +457,10 @@ void App::command(Command id) {
         }
         break;
     case ImageInfo: info(); break;
+    case ShowPhotoshopLayers:
+        if (!openPhotoshopLayers(current_, uiLanguage() == Language::English))
+            warn(L"缺少 PSD 图层组件，或组件无法启动。");
+        break;
     case SlideShow: setSlideshow(!slideshow_); break;
     case SharePicture: {
         RECT anchor{};

@@ -6,6 +6,8 @@
 namespace ippview {
 namespace {
 
+constexpr wchar_t layersTool[] = L"ippview-layers.exe";
+
 const std::filesystem::path& codecDirectory() {
     static const auto path = []() -> std::filesystem::path {
         std::wstring exe(32768, L'\0');
@@ -27,6 +29,28 @@ bool codecComponentPresent(const wchar_t* name) {
 
 bool extendedCodecFilesPresent() {
     return codecComponentPresent(L"ippview-codecs.dll");
+}
+
+bool photoshopLayersPresent() {
+    return codecComponentPresent(layersTool);
+}
+
+bool openPhotoshopLayers(const std::filesystem::path& document, bool english) {
+    if (document.empty() || !photoshopLayersPresent()) return false;
+    std::error_code error;
+    const auto path = std::filesystem::absolute(document, error);
+    if (error || path.native().find(L'"') != std::wstring::npos) return false;
+    // Resolve the optional component beside the viewer, never on PATH or
+    // relative to the image. The document is a single literal argument.
+    const auto exe = codecDirectory() / layersTool;
+    auto command = L"\"" + exe.native() + (english ? L"\" --en \"" : L"\" \"") + path.native() + L"\"";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        codecDirectory().c_str(), &startup, &process)) return false;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
 }
 
 HMODULE loadCodecComponent(const wchar_t* name) {

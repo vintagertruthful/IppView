@@ -300,6 +300,7 @@ if(IPPVIEW_CODEC_ROOT)
         target_link_libraries(ippview PRIVATE "${IPPVIEW_TIFF}")
     endif()
     target_link_libraries(ippview PRIVATE "${IPPVIEW_JPEG}" "${ippview_png_link}" "${IPPVIEW_ZLIB_LINK}" cabinet)
+    add_subdirectory(components/psd-layers)
     set_property(TARGET ippview PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 

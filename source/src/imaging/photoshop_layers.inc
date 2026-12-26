@@ -2,6 +2,8 @@
 struct PsdBox {
     std::int64_t top{}, left{}, bottom{}, right{};
 
+    bool operator==(const PsdBox&) const = default;
+
     static PsdBox read(Input& in) {
         const auto coord = [&] { return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(in.be(4))); };
         return {coord(), coord(), coord(), coord()};
@@ -32,9 +34,7 @@ struct PsdBox {
 struct PsdGrid {
     std::vector<unsigned> columns, rows;
 
-    PsdGrid(ImageRegion area, const DecodeRequest* tile) {
-        if (!tile) return;
-        const auto [width, height] = photoshopTileSize(area, *tile, 8);
+    PsdGrid(ImageRegion area, unsigned width, unsigned height) {
         if (width == area.width && height == area.height) return;
         columns.resize(width);
         rows.resize(height);
@@ -53,14 +53,26 @@ struct PsdGrid {
 
 struct PsdLayer {
     struct Channel { int id; size_t length; Bytes data; };
+    using Planes = std::array<Bytes, 5>; // Mask, alpha, red, green, blue.
     std::vector<Channel> channels;
     PsdBox box, mask, original;
     std::string_view blend;
+    Bytes legacyName, unicodeName;
     unsigned opacity{}, divider{}, background{}, maskFlags{};
-    bool visible{}, clipped{}, masked{}, unsupported{}, blendClips{true}, needsBackdrop{};
+    bool visible{}, hidden{}, clipped{}, masked{}, unsupported{}, blendClips{true}, needsBackdrop{};
     size_t folder{};
 
-    bool read(Input& records, unsigned lengthBytes) {
+    bool collectPlanes(Planes& planes) const {
+        for (const auto& c : channels) {
+            if (c.id < -2 || c.id > 2) return false;
+            auto& plane = planes[static_cast<size_t>(c.id + 2)];
+            if (!plane.empty() || c.data.size() < 2) return false;
+            plane = c.data;
+        }
+        return true;
+    }
+
+    bool read(Input& records, unsigned lengthBytes, bool allowShapeCache) {
         box = PsdBox::read(records);
         const auto count = records.be(2);
         if (!box.valid() || count > 56) return false;
@@ -86,7 +98,8 @@ struct PsdLayer {
             maskFlags = data.byte();
             masked = !(maskFlags & 2);
             if (!data.valid || !mask.valid()) return false;
-            unsupported = masked && (length != 20 || (maskFlags & ~7u) || (background && background != 255));
+            const bool generated = allowShapeCache && maskFlags == 8 && !background && mask == box;
+            unsupported = masked && (length != 20 || (!generated && (maskFlags & ~7u)) || (background && background != 255));
             if (maskFlags & 1) {
                 mask.left += box.left;
                 mask.right += box.left;
@@ -97,14 +110,17 @@ struct PsdLayer {
         Input ranges{extra.take(extra.be(4))};
         if (ranges.rest.size() > 57 * 8 || ranges.rest.size() % 8) return false;
         while (!ranges.rest.empty()) unsupported |= ranges.be(4) != 0x0000ffff;
-        extra.take((extra.byte() + 4u) / 4u * 4u - 1u);
+        const unsigned nameSize = extra.byte();
+        legacyName = extra.take(nameSize);
+        extra.take(3 - nameSize % 4); // The length byte is included in the four-byte alignment.
         unsigned fill = 255;
         unsigned blocks{};
+        bool shapeFill{}, vectorMask{}, shapeOrigin{};
         while (extra.rest.size() >= 12 && extra.valid) {
             if (++blocks > 1024) return false;
             const auto sig = text(extra.take(4)), key = text(extra.take(4));
             if (sig != "8BIM" && sig != "8B64") return false;
-            const auto size = extra.be(sig == "8B64" ? 8 : 4);
+            const auto size = extra.be(sig == "8B64" ? 8u : PhotoshopDocument::blockLengthBytes(lengthBytes, key));
             Input block{extra.take(size)};
             extra.take(size & 1);
             if (key == "lsct" || key == "lsdk") {
@@ -116,22 +132,37 @@ struct PsdLayer {
                 }
                 if (size >= 16) unsupported |= block.be(4) != 0;
             } else if (key == "iOpa") fill = block.byte();
+            else if (key == "luni") unicodeName = block.rest;
             else if (key == "clbl") blendClips = block.byte() != 0;
             else if (key == "knko") unsupported |= block.byte() != 0;
             else if (key == "brst") unsupported |= size != 0;
+            else if (key == "SoCo" || key == "GdFl") {
+                shapeFill = true;
+                unsupported |= size < 4 || block.be(4) != 16;
+            } else if (key == "vmsk") {
+                vectorMask = true;
+                unsupported |= size < 8 || block.be(4) != 3 || block.be(4) != 0;
+            } else if (key == "vogk") shapeOrigin = true;
             // Only ignore metadata known not to change stored raster appearance. Adjustments,
             // vector masks, styles and unrecognized effects need the document preview instead.
-            else if (key != "luni" && key != "lnsr" && key != "lyid" && key != "lspf" && key != "lclr" &&
+            else if (key != "lnsr" && key != "lyid" && key != "lspf" && key != "lclr" &&
                      key != "shmd" && key != "fxrp" && key != "infx" && key != "sn2P" && key != "lyvr" &&
                      key != "TySh" && key != "tySh" && key != "SoLd" && key != "SoLE" && key != "PlLd" &&
                      key != "plLd" && key != "lnkf" && key != "lnk2" && key != "lnk3") unsupported = true;
             if (!block.valid) return false;
         }
-        unsupported |= !divider && ((flags & 24) == 24 || blend == "pass");
+        // The viewer falls back to the embedded composite for vector content.
+        // Only the layers tool may use a solid/gradient shape's stored RGBA.
+        const bool nonPixel = !divider && (flags & 24) == 24;
+        if (nonPixel || shapeFill || vectorMask || shapeOrigin || maskFlags == 8)
+            unsupported |= !allowShapeCache || !nonPixel || !shapeFill || !vectorMask || box.empty() ||
+                (hasMask && maskFlags != 8) || std::ranges::none_of(channels, [](auto& c) { return c.id == -1; });
+        unsupported |= !divider && blend == "pass";
         unsupported |= blend != "norm" && blend != "pass" && blend != "mul " && blend != "scrn";
         for (const auto& c : channels)
             unsupported |= c.id < -2 || c.id > 2 || (c.id == -2 && !hasMask);
-        visible = !(flags & 2) && opacity != 0;
+        hidden = (flags & 2) != 0;
+        visible = !hidden && opacity != 0;
         opacity = (opacity * fill + 127) / 255;
         return records.valid && extra.valid && clipping <= 1 && extra.rest.size() <= 3 &&
             std::ranges::all_of(extra.rest, [](auto b) { return b == 0; });
@@ -203,22 +234,29 @@ struct PsdSurface {
     }
 };
 
-bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatiblePixels& image, const auto& cancelled,
-                     const DecodeRequest* tile = nullptr) {
-    const PsdGrid grid(area, tile);
-    const auto canvas = grid.project({area.y, area.x, area.y + area.height, area.x + area.width});
-    const auto count = doc.info.layers;
-    if (doc.info.channels < 3 || doc.info.bits != 8 || doc.info.mode != 3 || !count || count > 256 ||
-        canvas.pixels() > compatiblePixelLimit) return false;
-    const unsigned lengthBytes = doc.lengthBytes();
+// Each span points into the original document. Keep the records in document
+// coordinates so a later visibility change can rebuild group bounds.
+bool readLayerRecords(const PhotoshopDocument& doc, std::vector<PsdLayer>& layers, const auto& cancelled,
+                      bool allowShapeCache = false) {
     Input records{doc.records};
+    layers.resize(doc.info.layers);
+    for (auto& layer : layers)
+        if (cancelled() || !layer.read(records, doc.lengthBytes(), allowShapeCache)) return false;
+    for (auto& layer : layers)
+        for (auto& c : layer.channels) c.data = records.take(c.length);
+    return records.valid && !cancelled();
+}
+
+bool composeLayers(const PhotoshopDocument& doc, std::vector<PsdLayer>& layers, ImageRegion area,
+                   unsigned width, unsigned height, bool tile, CompatiblePixels& image, const auto& cancelled) {
+    const PsdGrid grid(area, width, height);
+    const auto canvas = grid.project({area.y, area.x, area.y + area.height, area.x + area.width});
+    if (canvas.pixels() > compatiblePixelLimit || cancelled()) return false;
 
     // A bounding divider precedes its children. Visibility and blend mode live on the trailing folder.
-    std::vector<PsdLayer> layers(static_cast<size_t>(count));
     std::vector<size_t> groups;
     for (size_t i = 0; i < layers.size(); ++i) {
         auto& layer = layers[i];
-        if (cancelled() || !layer.read(records, lengthBytes)) return false;
         layer.original = layer.box;
         layer.box = grid.project(layer.box);
         if (layer.divider == 3) {
@@ -244,21 +282,13 @@ bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatibleP
         }
     }
     if (!groups.empty()) return false;
-    for (auto& layer : layers)
-        for (auto& c : layer.channels) c.data = records.take(c.length);
-    if (!records.valid || cancelled()) return false;
 
-    const unsigned countBytes = lengthBytes / 2;
+    const unsigned countBytes = doc.lengthBytes() / 2;
     size_t work{}, planeWork{};
     const auto scratchLimit = tile ? webtoonPageByteLimit / 4 : compatiblePixelLimit;
     const auto raster = [&](const PsdLayer& layer, PsdSurface& surface) {
-        std::array<Bytes, 5> planes{};
-        for (const auto& c : layer.channels) {
-            if (c.id < -2 || c.id > 2) return false;
-            auto& plane = planes[static_cast<size_t>(c.id + 2)];
-            if (!plane.empty() || c.data.size() < 2) return false;
-            plane = c.data;
-        }
+        PsdLayer::Planes planes{};
+        if (!layer.collectPlanes(planes)) return false;
         if (!layer.divider) {
             for (unsigned c = 1; c <= 4; ++c) {
                 if (c == 1 && planes[c].empty()) continue;
@@ -331,15 +361,25 @@ bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatibleP
     };
     PsdSurface result{canvas, std::vector<std::uint8_t>(canvas.pixels() * 4)};
     if (!render(render, 0, layers.size(), result, 0)) return false;
-    bool alpha = false;
-    for (size_t i = 3; i < result.bgra.size(); i += 4) {
-        if ((i & 65535) == 3 && cancelled()) return false;
-        if (result.bgra[i] != 255) { alpha = true; break; }
-    }
     image.w = static_cast<unsigned>(canvas.width());
     image.h = static_cast<unsigned>(canvas.bottom - canvas.top);
-    image.alpha = alpha;
     image.bgra = std::move(result.bgra);
+    return !cancelled();
+}
+
+bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatiblePixels& image, const auto& cancelled,
+                     const DecodeRequest* tile = nullptr) {
+    const auto count = doc.info.layers;
+    if (doc.info.channels < 3 || doc.info.bits != 8 || doc.info.mode != 3 || !count || count > 256) return false;
+    const auto [w, h] = tile ? photoshopTileSize(area, *tile, 8) : std::pair{area.width, area.height};
+    std::vector<PsdLayer> layers;
+    if (!readLayerRecords(doc, layers, cancelled) ||
+        !composeLayers(doc, layers, area, w, h, tile != nullptr, image, cancelled)) return false;
+    image.alpha = false;
+    for (size_t i = 3; i < image.bgra.size(); i += 4) {
+        if ((i & 65535) == 3 && cancelled()) return false;
+        if (image.bgra[i] != 255) { image.alpha = true; break; }
+    }
     const auto profile = doc.profile;
     if (profile.size() <= 4 * 1024 * 1024) image.icc.assign(profile.begin(), profile.end());
     return !cancelled();

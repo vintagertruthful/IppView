@@ -1,4 +1,7 @@
 #include "photoshop.h"
+#ifdef IPPVIEW_LAYER_TOOL
+#include "photoshop_layers.h"
+#endif
 #include "compatible_input.h"
 #include "compatible_pixels.h"
 #include "linear_color.h"
@@ -71,6 +74,15 @@ struct PhotoshopDocument {
 
     unsigned lengthBytes() const { return info.version == 1 ? 4 : 8; }
 
+    // In PSB, selected additional-information keys use 64-bit lengths even
+    // with the 8BIM signature, both inside a layer and after the global mask.
+    static unsigned blockLengthBytes(unsigned lengthBytes, std::string_view key) {
+        constexpr std::string_view wideKeys[]{
+            "LMsk", "Lr16", "Lr32", "Layr", "Mt16", "Mt32", "Mtrn", "Alph", "FMsk", "lnk2", "FEid", "FXid", "PxSD"
+        };
+        return lengthBytes == 8 && std::ranges::find(wideKeys, key) != std::end(wideKeys) ? 8u : 4u;
+    }
+
     // Adobe Photoshop File Formats, image resource blocks. A Pascal name and
     // each payload are padded separately to even length.
     void resources(Input src) {
@@ -110,17 +122,13 @@ struct PhotoshopDocument {
         };
         recordList(section.take(section.be(lengthBytes())));
         section.take(section.be(4)); // Global layer mask.
-        constexpr std::string_view wideKeys[]{
-            "LMsk", "Lr16", "Lr32", "Layr", "Mt16", "Mt32", "Mtrn", "Alph", "FMsk", "lnk2", "FEid", "FXid", "PxSD"
-        };
         const auto layerKey = info.bits == 16 ? "Lr16" : info.bits == 32 ? "Lr32" : "Layr";
         const auto alphaKey = info.bits == 16 ? "Mt16" : info.bits == 32 ? "Mt32" : "Mtrn";
         for (unsigned n = 0; n < 65536 && section.valid && section.rest.size() >= 12; ++n) {
             const auto signature = text(section.take(4));
             if (signature != "8BIM" && signature != "8B64") break;
             const auto key = text(section.take(4));
-            const bool wide = info.version == 2 && std::ranges::find(wideKeys, key) != std::end(wideKeys);
-            const auto data = section.take(section.be(wide ? 8 : 4));
+            const auto data = section.take(section.be(blockLengthBytes(lengthBytes(), key)));
             if (!section.valid) break;
             if (key == layerKey) recordList(data);
             if (key == alphaKey && data.empty()) mergedAlpha = true;
@@ -195,6 +203,10 @@ struct PhotoshopZip {
 #include "photoshop_composite.inc"
 #include "photoshop_layers.inc"
 
+#ifdef IPPVIEW_LAYER_TOOL
+} // namespace
+#include "photoshop_layer_tool.inc"
+#else
 bool thumbnailPixels(Bytes resource, bool legacy, const DecodeRequest& request,
                      const std::atomic<std::uint64_t>& latest, Image& image) {
     Input in{resource};
@@ -383,4 +395,5 @@ RegionResult readPhotoshopRegion(const RegionRequest& request, const std::atomic
     result.pixels = std::move(pixels);
     return result;
 }
+#endif
 } // namespace ippview

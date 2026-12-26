@@ -35,10 +35,6 @@ std::pair<unsigned, unsigned> linearPreviewSize(unsigned w, unsigned h, unsigned
     return {std::max(1u, static_cast<unsigned>(pw * factor)), std::max(1u, static_cast<unsigned>(ph * factor))};
 }
 
-unsigned sampleCenter(unsigned index, unsigned source, unsigned dest) {
-    return static_cast<unsigned>((static_cast<std::uint64_t>(index) * source + source / 2) / dest);
-}
-
 std::array<unsigned, 2> orientedSourcePixel(unsigned x, unsigned y, unsigned w, unsigned h, unsigned orientation) {
     switch (orientation) {
     case 2: return {w - 1 - x, y};

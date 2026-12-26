@@ -32,6 +32,7 @@ enum Command : WORD {
     ComparePin = 230, CompareSwitch, CompareSplit, CompareSync, CompareClear,
     TogglePick, PickedOnly, ClearPicks, CopyPickedPaths, InspectPixel,
     ReadingActual = 240, ReadingPercent, ReadingPixels, ReadingWindowPercent, ReadingSaveDefault, ReadingRestoreDefault,
+    ShowPhotoshopLayers,
 };
 
 enum KeyModifiers : std::uint8_t { Shift = 1, Ctrl = 2, Alt = 4 };

@@ -543,12 +543,15 @@ private:
                (image_.regionDecoder == RegionDecoder::Photoshop || image_.photoshopSource != PhotoshopSource::None);
     }
     bool canStartWebtoon() const;
+    bool hasPhotoshopFile() const;
     bool commandAvailable(Command id) const {
+        if (id == ShowPhotoshopLayers && !hasPhotoshopFile()) return false;
         if (id == WebtoonReading && picks_.filtered) return false;
         if (id >= ComparePin && id <= InspectPixel && inWebtoon()) return false;
         if (compare_.bitmap && compare_.activeA()) {
             switch (id) {
             case TogglePick: case ImageInfo: case DeletePicture: case RenamePicture: case EditPicture:
+            case ShowPhotoshopLayers:
             case ExportPicture: case SaveOriginal: case CompressPicture: case CopyPicture: case CopyOriginal:
             case CopyResolution: case CopyName: case CopyFullPath: case CopyDirectory: case SharePicture:
             case ShareWithWindows: case PrintPicture: case DesktopPicture: case FileLocation: case OpenWith:
