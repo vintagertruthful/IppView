@@ -137,6 +137,18 @@ public:
     }
 };
 
+void traceRecognitionFrame(GlyphMask& p) {
+    p.move(2.8f, 7).to(2.8f, 4.8f).quad(2.8f, 2.8f, 4.8f, 2.8f).to(7, 2.8f);
+    p.move(13, 2.8f).to(15.2f, 2.8f).quad(17.2f, 2.8f, 17.2f, 4.8f).to(17.2f, 7);
+    p.move(17.2f, 13).to(17.2f, 15.2f).quad(17.2f, 17.2f, 15.2f, 17.2f).to(13, 17.2f);
+    p.move(7, 17.2f).to(4.8f, 17.2f).quad(2.8f, 17.2f, 2.8f, 15.2f).to(2.8f, 13);
+}
+
+void tracePictureFrame(GlyphMask& p) {
+    p.move(4, 3.5f).to(16, 3.5f).quad(18, 3.5f, 18, 5.5f).to(18, 14.5f).quad(18, 16.5f, 16, 16.5f).to(4, 16.5f);
+    p.quad(2, 16.5f, 2, 14.5f).to(2, 5.5f).quad(2, 3.5f, 4, 3.5f);
+}
+
 void traceGlyph(GlyphMask& p, Glyph glyph) {
     switch (glyph) {
     case Glyph::Previous:
@@ -202,15 +214,11 @@ void traceGlyph(GlyphMask& p, Glyph glyph) {
         p.to(15.6f, 15.3f).quad(15.3f, 16, 14.5f, 16).to(3.2f, 16).quad(1.5f, 16, 2, 14.5f);
         break;
     case Glyph::Pin:
-        p.move(5, 3.5f).to(15, 3.5f);
-        p.move(6.8f, 3.5f).to(6.8f, 8.2f).to(4.5f, 11.4f).to(15.5f, 11.4f).to(13.2f, 8.2f).to(13.2f, 3.5f);
-        p.move(10, 11.4f).to(10, 17.2f);
-        break;
     case Glyph::Pinned:
         p.move(5, 3.5f).to(15, 3.5f);
         p.move(6.8f, 3.5f).to(6.8f, 8.2f).to(4.5f, 11.4f).to(15.5f, 11.4f).to(13.2f, 8.2f).to(13.2f, 3.5f);
         p.move(10, 11.4f).to(10, 17.2f);
-        p.move(10, 5.8f).to(10, 8.5f);
+        if (glyph == Glyph::Pinned) p.move(10, 5.8f).to(10, 8.5f);
         break;
     case Glyph::Maximize:
         p.move(5.5f, 4.5f).to(14.5f, 4.5f).quad(15.5f, 4.5f, 15.5f, 5.5f).to(15.5f, 14.5f);
@@ -267,6 +275,12 @@ void traceGlyph(GlyphMask& p, Glyph glyph) {
         p.move(11.8f, 3).to(17, 3).to(17, 8.2f);
         p.move(17, 3).to(11.6f, 8.4f);
         break;
+    case Glyph::Borderless:
+        p.move(3, 8).to(3, 4).to(7, 4);
+        p.move(13, 4).to(17, 4).to(17, 8);
+        p.move(17, 12).to(17, 16).to(13, 16);
+        p.move(7, 16).to(3, 16).to(3, 12);
+        break;
     case Glyph::FlipHorizontal:
         p.move(10, 2).to(10, 18);
         p.move(6.8f, 5).to(2, 15).to(6.8f, 15).to(6.8f, 5);
@@ -293,8 +307,7 @@ void traceGlyph(GlyphMask& p, Glyph glyph) {
         p.move(7, 13.5f).to(11, 13.5f);
         break;
     case Glyph::Picture:
-        p.move(4, 3.5f).to(16, 3.5f).quad(18, 3.5f, 18, 5.5f).to(18, 14.5f).quad(18, 16.5f, 16, 16.5f).to(4, 16.5f);
-        p.quad(2, 16.5f, 2, 14.5f).to(2, 5.5f).quad(2, 3.5f, 4, 3.5f);
+        tracePictureFrame(p);
         p.move(2.5f, 14).to(7, 9.5f).to(13.5f, 16);
         p.move(11, 13.4f).to(14.4f, 10).to(17.7f, 13.3f);
         p.move(12.2f, 7).to(12.5f, 7);
@@ -424,8 +437,7 @@ void traceGlyph(GlyphMask& p, Glyph glyph) {
         p.move(15.4f, 8).to(15.4f, 12);
         break;
     case Glyph::Navigator:
-        p.move(4, 3.5f).to(16, 3.5f).quad(18, 3.5f, 18, 5.5f).to(18, 14.5f).quad(18, 16.5f, 16, 16.5f).to(4, 16.5f);
-        p.quad(2, 16.5f, 2, 14.5f).to(2, 5.5f).quad(2, 3.5f, 4, 3.5f);
+        tracePictureFrame(p);
         p.move(5, 6.5f).to(12, 6.5f).to(12, 12).to(5, 12).to(5, 6.5f);
         break;
     case Glyph::Warning:
@@ -468,16 +480,12 @@ void traceGlyph(GlyphMask& p, Glyph glyph) {
         p.move(12.4f, 7.6f).to(14.8f, 10).to(12.4f, 12.4f);
         break;
     case Glyph::LongImageUnlock:
-        p.move(6, 8.7f).to(14, 8.7f).quad(16, 8.7f, 16, 10.7f).to(16, 15).quad(16, 17, 14, 17).to(6, 17);
-        p.quad(4, 17, 4, 15).to(4, 10.7f).quad(4, 8.7f, 6, 8.7f);
-        p.move(10, 12).to(10, 13.8f);
-        p.move(6.5f, 8.7f).to(6.5f, 6).quad(6.5f, 2.5f, 10, 2.5f).quad(13.5f, 2.5f, 13.5f, 6);
-        break;
     case Glyph::LongImageLock:
         p.move(6, 8.7f).to(14, 8.7f).quad(16, 8.7f, 16, 10.7f).to(16, 15).quad(16, 17, 14, 17).to(6, 17);
         p.quad(4, 17, 4, 15).to(4, 10.7f).quad(4, 8.7f, 6, 8.7f);
         p.move(10, 12).to(10, 13.8f);
-        p.move(6.5f, 8.7f).to(6.5f, 6).quad(6.5f, 2.5f, 10, 2.5f).quad(13.5f, 2.5f, 13.5f, 6).to(13.5f, 8.7f);
+        p.move(6.5f, 8.7f).to(6.5f, 6).quad(6.5f, 2.5f, 10, 2.5f).quad(13.5f, 2.5f, 13.5f, 6);
+        if (glyph == Glyph::LongImageLock) p.to(13.5f, 8.7f);
         break;
     case Glyph::LongImageExit:
         p.move(4.8f, 4.8f).to(15.2f, 15.2f);
@@ -491,10 +499,7 @@ void traceGlyph(GlyphMask& p, Glyph glyph) {
         p.move(12, 17.2f).to(12.2f, 17.2f);
         break;
     case Glyph::OcrText:
-        p.move(2.8f, 7).to(2.8f, 4.8f).quad(2.8f, 2.8f, 4.8f, 2.8f).to(7, 2.8f);
-        p.move(13, 2.8f).to(15.2f, 2.8f).quad(17.2f, 2.8f, 17.2f, 4.8f).to(17.2f, 7);
-        p.move(17.2f, 13).to(17.2f, 15.2f).quad(17.2f, 17.2f, 15.2f, 17.2f).to(13, 17.2f);
-        p.move(7, 17.2f).to(4.8f, 17.2f).quad(2.8f, 17.2f, 2.8f, 15.2f).to(2.8f, 13);
+        traceRecognitionFrame(p);
         p.move(6.8f, 7).to(13.2f, 7);
         p.move(10, 7).to(10, 13.5f);
         break;
@@ -515,10 +520,7 @@ void traceGlyph(GlyphMask& p, Glyph glyph) {
         p.move(4, 13).to(10, 7).to(16, 13);
         break;
     case Glyph::Recognition:
-        p.move(2.8f, 7).to(2.8f, 4.8f).quad(2.8f, 2.8f, 4.8f, 2.8f).to(7, 2.8f);
-        p.move(13, 2.8f).to(15.2f, 2.8f).quad(17.2f, 2.8f, 17.2f, 4.8f).to(17.2f, 7);
-        p.move(17.2f, 13).to(17.2f, 15.2f).quad(17.2f, 17.2f, 15.2f, 17.2f).to(13, 17.2f);
-        p.move(7, 17.2f).to(4.8f, 17.2f).quad(2.8f, 17.2f, 2.8f, 15.2f).to(2.8f, 13);
+        traceRecognitionFrame(p);
         p.move(10, 6.7f).counterclockwise(3.3f, 10, 13.3f).counterclockwise(3.3f, 10, 6.7f);
         break;
     case Glyph::Compress:

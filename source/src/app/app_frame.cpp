@@ -10,6 +10,7 @@ namespace ippview::viewer {
 
 namespace {
 constexpr ULONGLONG titleHideDelayMs = 180;
+constexpr ULONGLONG readingTitleDelayMs = 1800;
 
 constexpr std::array galleryBottomLeft{ToggleThumbnails, SlideShow, ImageInfo};
 } // namespace
@@ -113,7 +114,7 @@ void App::paintCaption(HDC dc, int proposedWidth) {
         const LONG inset = std::max<LONG>(galleryCaptionRight_, area.right - captionPinLeft_) + dip(8);
         if (inset * 2 < area.right) {
             if (compareActive()) title = compareTitle();
-            if (activeArchive_) title += L"  (" + std::to_wstring(index_ + 1) + L"/" + std::to_wstring(collectionSize()) + L")";
+            if (activeArchive_ && !inWebtoon()) title += L"  (" + std::to_wstring(index_ + 1) + L"/" + std::to_wstring(collectionSize()) + L")";
             if (!picks_.items.empty()) title += L"  " + pickStatus();
             title = archiveCaption(title, area.right - inset * 2);
             drawText(dc, font_, GetActiveWindow() == window ? colors_.text : colors_.subtle, title.c_str(),
@@ -501,8 +502,7 @@ void App::syncButtons() {
     if (!title.empty()) title += L" — ";
     title += tr(viewerTitle);
     SetWindowTextW(window, title.c_str());
-    InvalidateRect(outsideTitle_, nullptr, FALSE);
-    InvalidateRect(insideTitle_, nullptr, FALSE);
+    syncBorderlessText();
     if (thumbnailStrip_ && thumbnailStrip_->visible() != thumbnailStripVisible()) layout();
     else {
         updateThumbnailStrip();
@@ -541,6 +541,8 @@ void App::toggleFullscreen() {
 
 void App::toggleBorderless() {
     releaseReadingScrollbar();
+    if (isReadingButton(GetFocus())) SetFocus(canvasWindow());
+    if (prefs_.readingTools == ReadingToolsMode::Timed) readingDirectAt_ = GetTickCount64();
     if (fullscreen_) toggleFullscreen();
     hideOverlayToolbar();
     if (borderless_) {
@@ -566,6 +568,18 @@ void App::toggleBorderless() {
     syncCanvasComposition();
     updateFrameCorners();
     layout();
+    if (borderless_ && reading()) revealBorderlessTitle();
+}
+
+void App::syncBorderlessText() {
+    // The chapter can move without changing current_ or the initially opened archive member.
+    const auto name = inWebtoon() ? webtoonTitle_ : compareActive() ? compareTitle() :
+        !current_.empty() ? pictureFilename() : std::wstring(tr(viewerTitle));
+    for (const auto title : {outsideTitle_, insideTitle_}) {
+        if (!title) continue;
+        SetWindowTextW(title, name.c_str());
+        InvalidateRect(title, nullptr, FALSE);
+    }
 }
 
 void App::updateBorderlessTitle() {
@@ -641,7 +655,7 @@ void App::tickBorderlessTitle() {
             setTitleTarget(true, now);
         }
     }
-    if (now - lastTitleHover_ >= titleHideDelayMs) setTitleTarget(false, now);
+    if (now - lastTitleHover_ >= (reading() ? readingTitleDelayMs : titleHideDelayMs)) setTitleTarget(false, now);
     const int target = titleRevealed_ ? 255 : 0;
     if (titleOpacity_ == target) return;
     const BYTE opacity = highContrast_ ? static_cast<BYTE>(target) :
@@ -664,10 +678,13 @@ void App::paintBorderlessTitle(HWND title, HDC dc) {
     const COLORREF text = onImage ? RGB(246, 246, 246) : colors_.text;
     const COLORREF grip = onImage ? RGB(184, 184, 187) : colors_.subtle;
     fill(dc, area, titleBackground(title));
-    const std::wstring name = compareActive() ? compareTitle() : !current_.empty() ? pictureFilename() : tr(viewerTitle);
+    std::wstring name(GetWindowTextLengthW(title) + 1, L'\0');
+    GetWindowTextW(title, name.data(), static_cast<int>(name.size()));
     const int center = area.right / 2;
-    drawText(dc, font_, text, name.c_str(), {dip(12), 0, center - dip(20), area.bottom},
-             DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    const int right = inWebtoon() ? area.right - dip(52) : center - dip(20);
+    drawText(dc, font_, text, name.c_str(), {dip(12), 0, right, area.bottom},
+             DT_VCENTER | DT_SINGLELINE | (inWebtoon() ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
+    if (inWebtoon()) return;
     const int y = area.bottom / 2;
     fill(dc, {center - dip(9), y - dip(1), center + dip(9), y + dip(1)}, grip);
 }

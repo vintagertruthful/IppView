@@ -8,6 +8,13 @@
 namespace ippview::viewer {
 
 namespace {
+double processCpuMs() {
+    FILETIME start{}, end{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &start, &end, &kernel, &user)) return 0;
+    const auto ticks = [](FILETIME t) { return (std::uint64_t{t.dwHighDateTime} << 32) | t.dwLowDateTime; };
+    return (ticks(kernel) + ticks(user)) / 10000.0;
+}
+
 std::uint64_t probeDigest(std::span<const std::uint8_t> pixels) {
     std::uint64_t digest = 14695981039346656037ull;
     for (const auto byte : pixels) digest = (digest ^ byte) * 1099511628211ull;
@@ -15,9 +22,11 @@ std::uint64_t probeDigest(std::span<const std::uint8_t> pixels) {
 }
 
 bool probeAnimation(FILE* report, const fs::path& path, const Image& image, bool advancedColor) {
-    if (image.animation != AnimationFormat::Heif || image.animationFrames < 2) return false;
+    const bool jxl = image.animation == AnimationFormat::Jxl;
+    if ((!jxl && image.animation != AnimationFormat::Heif) || image.animationFrames < 2) return false;
     AnimationRequest request{path, image.fileBytes, image.modified, image.preview.width, image.preview.height,
         image.animation, 1, 0, 0, true, true, advancedColor, image.archiveData, true};
+    request.jxlTimeline = image.jxlTimeline;
 #ifdef IPPVIEW_IPPSTILL_SEQUENCE
     request.ippStillSequence = image.backend == ippStillSequenceBackend;
 #endif
@@ -35,8 +44,8 @@ bool probeAnimation(FILE* report, const fs::path& path, const Image& image, bool
         bool operator==(const Signature&) const = default;
     };
     const auto record = [&](const char* kind, const AnimationFrame& frame, unsigned index) -> std::optional<Signature> {
-        if (frame.index != index || !frame.sample || !frame.delayMs || frame.pixels.bgra.empty()) return {};
-        const Signature signature{*frame.sample, frame.delayMs, probeDigest(frame.pixels.bgra)};
+        if (frame.index != index || (!jxl && !frame.sample) || !frame.delayMs || frame.pixels.bgra.empty()) return {};
+        const Signature signature{frame.sample.value_or(AnimationSample{}), frame.delayMs, probeDigest(frame.pixels.bgra)};
         fprintf(report, "%s=%u,%lld,%llu,%u,%u,%016llx,%016llx\n", kind, index,
             static_cast<long long>(signature.sample.pts), static_cast<unsigned long long>(signature.sample.duration),
             signature.sample.timescale, signature.delayMs, static_cast<unsigned long long>(signature.sample.nativeDigest),
@@ -52,12 +61,42 @@ bool probeAnimation(FILE* report, const fs::path& path, const Image& image, bool
     }
     if (frames.front().bgra != probeDigest(image.preview.bgra) || frames.front().delayMs != image.animationFirstDelay)
         return false;
-    for (unsigned i = image.animationFrames; i > 0; --i) {
+    if (jxl && record("animationLoop", submit(std::nullopt), 0) != frames.front()) return false;
+    // A backward JXL seek must replay its dependencies. Sample long timelines in linear total work.
+    const auto step = jxl ? std::max(1u, image.animationFrames / 8) : 1u;
+    for (unsigned i = image.animationFrames; i > 0; i -= std::min(i, step)) {
         const auto frame = record("animationSeek", submit(i - 1), i - 1);
         if (!frame || *frame != frames[i - 1]) return false;
     }
     const auto stopGeneration = ++generation;
     if (playback(AnimationRequest{.generation = stopGeneration}, generation).delayMs) return false;
+#ifdef IPPVIEW_JXL
+    if (jxl) {
+        // Stop inside the first frame, after the decoder has requested input.
+        // This probe runs without the viewer's background file readers.
+        const auto stopped = [&] { return generation.load() != stopGeneration; };
+        auto decoder = openJxlAnimation(request, stopped);
+        IO_COUNTERS before{}, atStop{}, after{};
+        if (!decoder || !decoder->setOutputSize(request.width, request.height) ||
+            !GetProcessIoCounters(GetCurrentProcess(), &before)) return false;
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point cancelledAt{};
+        const auto interrupted = decoder->decodeAt(0, true, [&] {
+            if (!stopped() && GetProcessIoCounters(GetCurrentProcess(), &atStop) &&
+                atStop.ReadTransferCount > before.ReadTransferCount) {
+                cancelledAt = Clock::now();
+                ++generation;
+            }
+            return stopped();
+        });
+        decoder.reset();
+        if (!stopped() || interrupted.delayMs || !interrupted.pixels.bgra.empty() ||
+            !GetProcessIoCounters(GetCurrentProcess(), &after)) return false;
+        const auto delay = std::chrono::duration<double, std::milli>(Clock::now() - cancelledAt);
+        fprintf(report, "jxlCancelReadBytes=%llu\njxlCancelCloseMs=%.3f\n",
+                after.ReadTransferCount - atStop.ReadTransferCount, delay.count());
+    }
+#endif
     ++request.session;
     const auto restarted = record("animationRestart", submit(1), 1);
     return restarted && *restarted == frames[1];
@@ -76,6 +115,7 @@ int probe(const fs::path& file, const ProbeOptions& options) {
     if (options.animation && _wcsicmp(file.extension().c_str(), L".mp4") == 0) request.formatHint = L".heics";
     if (options.rawFull) request.rawMode = RawMode::Full;
     request.advancedColor = options.linearColor;
+    request.retainJxlRows = options.warmRows;
     request.measureTiming = true;
     const bool archive = isArchivePath(file);
     const auto scanned = archive ? scanPictureArchive({file}, generation) : ArchiveScanResult{};
@@ -137,10 +177,21 @@ int probe(const fs::path& file, const ProbeOptions& options) {
             request.advancedColor = request.cachePngRows = false;
             request.verifiedArchiveData = image.archiveData;
             request.ippStillSingleFrame = image.ippStillSingleFrame();
+            const View orientation{.turns = static_cast<int>(options.turns), .flipX = options.flipX, .flipY = options.flipY};
+            IO_COUNTERS before{}, after{};
+            const auto start = std::chrono::steady_clock::now();
+            const auto cpu = processCpuMs();
+            GetProcessIoCounters(GetCurrentProcess(), &before);
             status = exportFullPicture({.input = std::move(request), .temp = image.archiveTemp,
                                        .nativeRows = image.nativeRows, .sourceRevision = revision,
                                        .sourceFileRevision = image.ippStillRevision, .target = options.exportPath,
-                                       .width = image.width, .height = image.height}, generation);
+                                       .orientation = orientation, .width = image.width, .height = image.height}, generation);
+            if (options.source && GetProcessIoCounters(GetCurrentProcess(), &after)) {
+                const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+                fprintf(report, "exportMs=%.2f\nexportCpuMs=%.2f\nexportReadOps=%llu\nexportReadBytes=%llu\n",
+                        elapsed.count(), processCpuMs() - cpu,
+                        after.ReadOperationCount - before.ReadOperationCount, after.ReadTransferCount - before.ReadTransferCount);
+            }
         }
         exported = status == ExportResult::Saved;
         const auto* description = status == ExportResult::Saved ? "saved" :
@@ -164,6 +215,10 @@ int probe(const fs::path& file, const ProbeOptions& options) {
         }
     }
     const bool animationOk = !options.animation || (ok && probeAnimation(report, file, image, options.linearColor));
+#ifdef IPPVIEW_JXL
+    if (options.animation && image.animation == AnimationFormat::Jxl)
+        fprintf(report, "jxlTimelineScans=%u\n", jxlTimelineScans());
+#endif
     if (options.animation) fprintf(report, "animationPlayback=%s\n", animationOk ? "ok" : "failed");
     fclose(report);
     return ok && exported && animationOk ? 0 : 1;

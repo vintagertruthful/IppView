@@ -397,6 +397,9 @@ void App::open(fs::path file, OpenOptions options) {
     if (entry) request.diskCache = request.cachePngRows = false;
     const bool sameCollection = entry || activeArchive_ ? entry.archive == activeArchive_.archive :
         !current_.empty() && samePath(current_.parent_path(), file.parent_path());
+    // Only a page turn in the same folder may keep the previous presentation.
+    // Its source bitmap still goes through the normal release and cache paths.
+    holdBrowseFrame_ = options.folderIndex && sameCollection && (hasImage() || (loading_ && holdBrowseFrame_));
     const auto viewport = canvasSize();
     const bool largeHandoff = viewport.x * viewport.y >= 6 * MiB ||
                               (activeDetail_ && activeDetail_->bytes() > regionByteLimit);
@@ -411,13 +414,11 @@ void App::open(fs::path file, OpenOptions options) {
     releaseReadingScrollbar();
     clipboardSource_.reset();
     std::optional<DecodedPreview> cached;
-    std::optional<PreviewTexture> texture;
     if (sameCollection) {
         // A completed read-ahead may still be waiting for its window message.
         if (!loading_) applyImage();
-        if (const auto* match = previewCache_.find(request)) {
-            cached = match->preview;
-            texture = match->texture;
+        cached = previewCache_.beginValidation(request);
+        if (cached) {
             // WM_TIMER may still be queued. The worker validates the file
             // revision before accepting either the preview or its native planes.
             if (GetTickCount64() >= preloadNativeUntil_) cached->image.ippStillSource.reset();
@@ -437,7 +438,7 @@ void App::open(fs::path file, OpenOptions options) {
                 false, std::move(displayed));
         }
     } else {
-        previewCache_.clearEntries();
+        previewCache_.resetCollection();
         browseDirection_ = 1;
         if (entry || activeArchive_) {
             folders_->cancel();
@@ -455,7 +456,6 @@ void App::open(fs::path file, OpenOptions options) {
     archiveProblem_ = ArchiveStatus::Invalid;
     previewCache_.displayed.reset();
     previewCache_.displayedRequest = {};
-    previewCache_.loadingTexture = std::move(texture);
     if (selectingFolder_) {
         selectingFolder_ = false;
         folders_->cancel();
@@ -476,7 +476,7 @@ void App::open(fs::path file, OpenOptions options) {
         smokeDetailMs_ = 0;
         smokeDeadline_ = Clock::now() + std::chrono::seconds(20);
     }
-    archivePreview_.reset();
+    clearSourceCaches();
     if (archivePreRender_ && !options.preserveView && !options.page && activeArchive_ && archiveUsesTemp(activeArchive_.item())) {
         request.archivePreRender = true;
         if (!borderless_) {
@@ -490,7 +490,7 @@ void App::open(fs::path file, OpenOptions options) {
         }
     }
     layoutCanvasActions();
-    SetTimer(window, loadingIndicatorTimer, 50, nullptr);
+    SetTimer(window, previewRecoveryTimer, 50, nullptr);
     awaitingBrowseFrame_ = true;
     presentedMs_ = 0;
     liveAutoplay_ = !options.preserveView;
@@ -501,11 +501,6 @@ void App::open(fs::path file, OpenOptions options) {
     handoff_.clearWaiting();
     quickFitPreview_.reset();
     hideFirstFrame();
-    pngCacheStarted_ = false;
-    pngDiskDetailMisses_ = diskDetailHits_ = 0;
-    diskPreviewHit_ = false;
-    pendingDiskPreview_.reset();
-    if (pngCache_) pngCache_->cancel();
     decodedBytes_ = 0;
     openStart_ = Clock::now();
     dropGraphicsLeadMs_ = dropHover_ && (graphicsPending_ || preparedGraphics_)
@@ -515,8 +510,6 @@ void App::open(fs::path file, OpenOptions options) {
     error_.clear();
     if (options.preserveView) view_.freePan = prefs_.freePan;
     else resetImageView();
-    clearDetail();
-    clearIppStillDetailCache();
     renderer_->clearImage();
     image_ = {};
     // Keep work already decoding the exact image the user just chose.
@@ -546,9 +539,11 @@ void App::open(fs::path file, OpenOptions options) {
 }
 
 void App::submitForeground(PreviewRequest foreground, bool preserveView) {
-    if (!foreground.cached && firstFrame_ && !renderer_->ready() && !renderer_->hasDisplayProfile() &&
-        !preserveView && !borderless_ && !prefs_.pixels && graphicsPreference_ != GraphicsPreference::Warp)
-        foreground.startupCanvas = canvasSize();
+    const bool startup = !foreground.cached && firstFrame_ && !preserveView && !borderless_ &&
+                         !renderer_->hasDisplayProfile();
+    const bool beforeGraphics = startup && !renderer_->ready();
+    const bool smoothPreview = startup && !prefs_.pixels && graphicsPreference_ != GraphicsPreference::Warp;
+    if (beforeGraphics && smoothPreview) foreground.startupCanvas = canvasSize();
     const auto startQuick = [&](bool photoshop) {
         try {
             if (!quickImages_) quickImages_ = std::make_unique<ImageWorker>(window, quickImageReady, decodePreview);
@@ -562,8 +557,7 @@ void App::submitForeground(PreviewRequest foreground, bool preserveView) {
             return false; // The foreground worker can still produce the complete preview.
         }
     };
-    if (!foreground.cached && firstFrame_ && !jpegQuarterPreview_ && !renderer_->ready() && !renderer_->hasDisplayProfile() &&
-        !preserveView && !borderless_ && deferGraphicsForPreview() && jpegExtension(current_.extension().native())) {
+    if (beforeGraphics && !jpegQuarterPreview_ && deferGraphicsForPreview()) {
         const auto size = canvasSize();
         foreground.decode.jpegFitWidth = static_cast<unsigned>(size.x);
         foreground.decode.jpegFitHeight = static_cast<unsigned>(size.y);
@@ -574,15 +568,12 @@ void App::submitForeground(PreviewRequest foreground, bool preserveView) {
             foreground.decode.jpegResizeQuickPreview = false;
             foreground.quickFit = false;
         }
-    } else if (!foreground.cached && firstFrame_ && !preserveView && !borderless_ && !prefs_.pixels &&
-               !foreground.decode.archive && !foreground.decode.page && graphicsPreference_ != GraphicsPreference::Warp &&
-               !renderer_->ready() && !renderer_->hasDisplayProfile()) {
+    } else if (beforeGraphics && smoothPreview && !foreground.decode.archive && !foreground.decode.page) {
         const auto ext = current_.extension();
         if (!_wcsicmp(ext.c_str(), L".psd") || !_wcsicmp(ext.c_str(), L".psb")) startQuick(true);
     }
-    const bool tryCachedPng = !foreground.cached && firstFrame_ && !preserveView && !borderless_ &&
-        !prefs_.pixels && foreground.decode.page == 0 && graphicsPreference_ != GraphicsPreference::Warp &&
-        !renderer_->hasDisplayProfile() && _wcsicmp(current_.extension().c_str(), L".png") == 0;
+    const bool tryCachedPng = smoothPreview && !foreground.decode.page &&
+                              _wcsicmp(current_.extension().c_str(), L".png") == 0;
     images_->submit(std::move(foreground));
     if (tryCachedPng) {
         try {
@@ -898,13 +889,12 @@ void App::applyGraphics() {
 void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
     const auto& request = completed.first.decode;
     auto& result = completed.second;
-    previewCache_.forget(request);
+    auto texture = previewCache_.finishValidation(request, result.reused);
     if (thumbnailStrip_) thumbnailStrip_->invalidate(index_);
-    // Keep Direct2D objects on the UI thread. The worker only validates file metadata.
-    auto texture = std::exchange(previewCache_.loadingTexture, std::nullopt);
-    const bool reuseTexture = result.reused && texture.has_value();
+    const bool reuseTexture = texture.has_value();
     loading_ = false;
-    KillTimer(window, loadingIndicatorTimer);
+    holdBrowseFrame_ = false;
+    KillTimer(window, previewRecoveryTimer);
     decodeTime_ = result.elapsed;
     decodeTiming_ = result.timing;
     smokePreviewReused_ = result.reused;

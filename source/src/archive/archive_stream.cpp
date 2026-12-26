@@ -216,15 +216,10 @@ ArchiveScanResult scanStreamArchive(const ArchiveScanRequest& request, const std
     return {std::move(result), ArchiveStatus::Ok};
 }
 
-bool visitStreamPrefixes(const ArchiveImage& first, const std::atomic<std::uint64_t>& latest,
-                         std::uint64_t generation, const ArchivePrefixVisitor& visit) {
+bool visitStreamPrefixes(const ArchiveImage& first, std::span<const size_t> sequence,
+                         const std::atomic<std::uint64_t>& latest, std::uint64_t generation,
+                         const ArchivePrefixVisitor& visit) {
     const auto& archive = *first.archive;
-    std::vector<size_t> sequence;
-    for (size_t i = 0; i < archive.images.size(); ++i) {
-        const auto& item = archive.images[i];
-        if (item.size <= archiveEntryLimit && isWebtoonPath(archiveSaveName(item.name))) sequence.push_back(i);
-    }
-    std::ranges::sort(sequence, {}, [&](size_t i) { return archive.images[i].position; });
     auto entry = first;
     std::array<std::uint32_t, 2> header{};
     std::shared_ptr<ArchiveData> data;

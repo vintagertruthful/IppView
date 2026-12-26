@@ -169,11 +169,12 @@ void App::onTimer(UINT_PTR id) {
         browseFeedback_.clear();
         invalidateBar();
         break;
-    case loadingIndicatorTimer:
-        if (loading_) {
-            invalidateBar();
-            if (!hasImage() && !firstFramePixels_) invalidateCanvas();
-        } else KillTimer(window, id);
+    case previewRecoveryTimer:
+        // A full message queue can lose either half of the quick/foreground handoff.
+        // Reuse the normal completion paths, including cancellation and generation checks.
+        if (loading_ && images_ && images_->missedNotification()) applyImage();
+        if (loading_ && quickImages_ && quickImages_->missedNotification()) applyQuickImage();
+        if (!loading_) KillTimer(window, id);
         break;
     case toolbarFadeTimer: tickToolbarFade(); break;
     case toolbarTimer: {
@@ -266,6 +267,18 @@ LRESULT App::appMessage(UINT message, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case smokeSnapshotCanvas: {
+        if (wp == 2) {
+            // PrintWindow cannot capture the separate borderless toolbar on a private desktop.
+            if (!smoke_.hold || !readingPopup_ || readingActivePanel_ != readingPopup_ ||
+                !IsWindowVisible(readingPopup_)) return 0;
+            auto path = smoke_.report;
+            path += L".popup.bgra";
+            FILE* output{};
+            if (_wfopen_s(&output, path.c_str(), L"wb") != 0) return 0;
+            presentReadingOverlay(readingPopup_, readingBodyAlpha_, nullptr, output);
+            const auto bytes = ftell(output);
+            return fclose(output) == 0 && bytes > 0;
+        }
         // Capture only this viewer's SDR render target, on demand and outside timed interactions.
         if (!smoke_.hold || !renderer_ || !hasImage() || loading_ ||
             pendingDetail_ || liveResize_ || dragging_ || wheelZoom_ ||
@@ -581,6 +594,12 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         }
         if (message == WM_MOUSELEAVE) SetTimer(self->window, inspectorLeaveTimer, 100, nullptr);
     }
+    // Keep the loading label intact until the first opaque frame replaces it.
+    // Its own buffered paint already includes the canvas background.
+    const auto needsBackdrop = [self] {
+        return self->renderer_ && self->renderer_->composed() && !self->loading_ &&
+               (!self->hasImage() || self->presentedMs_ > 0);
+    };
     switch (message) {
     case WM_NCHITTEST:
         if (self->borderless_ && self->borderlessResizeHit({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}) != HTCLIENT)
@@ -594,7 +613,7 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
             RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
         return 0;
     case WM_ERASEBKGND:
-        if (self->renderer_ && self->renderer_->composed()) {
+        if (needsBackdrop()) {
             RECT client{};
             GetClientRect(hwnd, &client);
             fill(reinterpret_cast<HDC>(wp), client, self->colors_.canvas);
@@ -605,7 +624,7 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         HDC dc = BeginPaint(hwnd, &paint);
         // The opaque visual already covers this area while panning. Only
         // initialize the GDI backing surface for new or exposed canvas areas.
-        if (self->renderer_ && self->renderer_->composed() && !self->renderer_->compositionCovers(paint.rcPaint))
+        if (needsBackdrop() && !self->renderer_->compositionCovers(paint.rcPaint))
             fill(dc, paint.rcPaint, self->colors_.canvas);
         self->paintCanvas(dc);
         EndPaint(hwnd, &paint);
@@ -615,9 +634,9 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         return SendMessageW(self->window, message, wp, lp);
     case WM_LBUTTONDOWN:
         if (self->pressVisionCrop(point)) return 0;
-        if (self->readingActivePanel_ && !self->readingExpanded_ && self->prefs_.readingTools != ReadingToolsMode::Timed &&
-            self->readingGripBounds().contains(point)) {
+        if (self->showsReadingGrip() && self->readingGripBounds().contains(point)) {
             self->readingRevealBlocked_ = false;
+            self->readingDirectAt_ = GetTickCount64();
             self->setReadingExpanded(true);
             self->updateReadingUi();
             return 0;
@@ -710,8 +729,7 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
             const auto nav = self->overview();
             const Point local{static_cast<float>(cursor.x), static_cast<float>(cursor.y)};
             if (self->visionCrop_) { SetCursor(LoadCursorW(nullptr, IDC_CROSS)); return TRUE; }
-            if (self->readingActivePanel_ && !self->readingExpanded_ && self->prefs_.readingTools != ReadingToolsMode::Timed &&
-                self->readingGripBounds().contains(local)) {
+            if (self->showsReadingGrip() && self->readingGripBounds().contains(local)) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }

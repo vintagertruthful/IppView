@@ -517,13 +517,15 @@ struct JpegBand {
     JDIMENSION height, capacity, max_access;
     JDIMENSION first, count, saved;
     JBLOCKARRAY rows;
+    uint8_t* compact;
+    JCOEF* dc;
     int dirty;
 };
 
 struct JpegStore {
     HANDLE file;  // Borrowed for this decode.
     uint64_t size, next, io_left;
-    unsigned memory_left, planes;
+    unsigned memory_left, dc_left, planes;
     int thumbnail_dc;
     struct JpegBand bands[4];
 };
@@ -673,25 +675,71 @@ static jvirt_barray_ptr jpeg_request_band(j_common_ptr decoder, int pool, boolea
     uint8_t* data = decoder->mem->alloc_large(decoder, pool, (size_t)capacity * stride + 63);
     data += (64u - ((uintptr_t)data & 63u)) & 63u;
     for (JDIMENSION i = 0; i < capacity; ++i) band->rows[i] = (JBLOCKROW)(data + (size_t)i * stride);
+    if (!store->thumbnail_dc) {
+        // During the first scan even a detailed photo has only DC terms.
+        // A later AC scan can promote each row independently to disk.
+        band->compact = decoder->mem->alloc_small(decoder, pool, height);
+        memset(band->compact, 0, height);
+        const uint64_t dc_bytes = size / DCTSIZE2;
+        if (dc_bytes <= store->dc_left) {
+            band->dc = malloc((size_t)dc_bytes);
+            if (band->dc) store->dc_left -= (unsigned)dc_bytes;
+        }
+    }
     return (jvirt_barray_ptr)band;
+}
+
+static int jpeg_pack_dc(struct JpegBand* band, JDIMENSION row) {
+    static const JBLOCK zero = {0};
+    const size_t columns = band->stride / sizeof(JBLOCK);
+    JCOEF* dc = band->dc ? band->dc + (band->first + row) * columns : NULL;
+    for (size_t x = 0; x < columns; ++x) {
+        const JCOEF* block = band->rows[row][x];
+        if ((!dc && block[0]) || memcmp(block + 1, zero + 1, sizeof(JBLOCK) - sizeof(JCOEF))) return 0;
+        if (dc) dc[x] = block[0];
+    }
+    return 1;
 }
 
 static void jpeg_transfer_band(j_common_ptr decoder, struct JpegBand* band, JDIMENSION count, int write) {
     struct JpegStore* store = &((struct JpegRead*)decoder->client_data)->store;
-    const uint64_t start = band->offset + (uint64_t)band->first * band->stride;
-    const DWORD bytes = count * band->stride;  // Bounded by the resident window.
-    if (start > store->size || bytes > store->size - start || bytes > store->io_left)
+    const uint64_t base = band->offset + (uint64_t)band->first * band->stride;
+    const uint64_t span = (uint64_t)count * band->stride;
+    if (base > store->size || span > store->size - base || span > store->io_left)
         ERREXIT(decoder, JERR_BAD_VIRTUAL_ACCESS);
-    store->io_left -= bytes;
-    OVERLAPPED position = {0};
-    position.Offset = (DWORD)start;
-    position.OffsetHigh = (DWORD)(start >> 32);
-    DWORD done = 0;
+    store->io_left -= span;  // Bound logical work even when there is no disk I/O.
+    uint8_t* compact = band->compact + band->first;
     if (write) {
-        if (!WriteFile(store->file, band->rows[0], bytes, &done, &position) || done != bytes)
-            ERREXIT(decoder, JERR_TFILE_WRITE);
-    } else if (!ReadFile(store->file, band->rows[0], bytes, &done, &position) || done != bytes) {
-        ERREXIT(decoder, JERR_TFILE_READ);
+        for (JDIMENSION i = 0; i < count; ++i) compact[i] = (uint8_t)jpeg_pack_dc(band, i);
+    }
+    for (JDIMENSION i = 0; i < count;) {
+        if (compact[i]) {
+            if (!write) {
+                memset(band->rows[i], 0, band->stride);
+                if (band->dc) {
+                    const size_t columns = band->stride / sizeof(JBLOCK);
+                    const JCOEF* dc = band->dc + (band->first + i) * columns;
+                    for (size_t x = 0; x < columns; ++x) band->rows[i][x][0] = dc[x];
+                }
+            }
+            ++i;
+            continue;
+        }
+        if (!store->file) ERREXIT(decoder, JERR_TFILE_WRITE);
+        const JDIMENSION first = i++;
+        while (i < count && !compact[i]) ++i;
+        const uint64_t start = base + (uint64_t)first * band->stride;
+        const DWORD bytes = (i - first) * band->stride;
+        OVERLAPPED position = {0};
+        position.Offset = (DWORD)start;
+        position.OffsetHigh = (DWORD)(start >> 32);
+        DWORD done = 0;
+        if (write) {
+            if (!WriteFile(store->file, band->rows[first], bytes, &done, &position) || done != bytes)
+                ERREXIT(decoder, JERR_TFILE_WRITE);
+        } else if (!ReadFile(store->file, band->rows[first], bytes, &done, &position) || done != bytes) {
+            ERREXIT(decoder, JERR_TFILE_READ);
+        }
     }
 }
 
@@ -760,7 +808,7 @@ static int budget_jpeg_scans(j_decompress_ptr decoder, const struct IppViewStrea
             decoder->comps_in_scan == decoder->num_components && !decoder->Ss && !decoder->Se && !decoder->Ah;
         MEMORYSTATUSEX memory = {0};
         memory.dwLength = sizeof(memory);
-        if ((!store->thumbnail_dc && (!image->jpeg_lock_large || !image->jpeg_lock_large(image->context))) ||
+        if ((!store->thumbnail_dc && (!image->lock_large || !image->lock_large(image->context))) ||
             image->cancelled(image->context) || !GlobalMemoryStatusEx(&memory)) return 0;
         uint64_t limit = large_limit;
         if (limit > memory.ullAvailPhys / 8) limit = memory.ullAvailPhys / 8;
@@ -773,9 +821,12 @@ static int budget_jpeg_scans(j_decompress_ptr decoder, const struct IppViewStrea
             if (store->thumbnail_dc) {
                 decoder->do_block_smoothing = FALSE;
             } else {
-                if (!image->jpeg_open_store) return 0;
-                store->file = image->jpeg_open_store(image->context, coefficients);
-                if (!store->file) return 0;
+                if (!image->open_scratch) return 0;
+                store->file = image->open_scratch(image->context, coefficients);
+                // If scratch space is unavailable, an exact DC-only image can
+                // still finish. The first dense eviction must then fail closed.
+                const uint64_t spare = available - window_limit;
+                store->dc_left = (unsigned)(spare < (64u << 20) ? spare : (64u << 20));
             }
             store->size = coefficients;
             store->memory_left = window_limit;
@@ -984,6 +1035,7 @@ cleanup:
         }
     }
     close_row_worker(&reader->rows);
+    for (unsigned i = 0; i < reader->store.planes; ++i) free(reader->store.bands[i].dc);
     jpeg_destroy_decompress(decoder);
     release_row_filter(&reader->filter);
     free(reader);
@@ -1022,6 +1074,46 @@ struct PngRead {
     struct PngScanlines* scanlines;
 };
 
+// Adam7 passes 1–6 contain only even source rows. Pass 7 delivers every odd
+// row in order, so it can be filtered immediately next to its even neighbour.
+// On disk each pass occupies one contiguous range of cropped RGBA samples.
+struct Adam7Pass {
+    unsigned x, step;
+    DWORD bytes;
+    uint64_t offset;
+};
+
+static void scatter_adam7_row(uint8_t* dest, const uint8_t* samples, const struct Adam7Pass* pass) {
+    size_t x = pass->x;
+    for (size_t i = 0; i < pass->bytes; i += 4, x += pass->step)
+        memcpy(dest + x * 4, samples + i, 4);
+}
+
+static void convert_adam7_row(struct IppViewStreamImage* image, uint8_t* row, unsigned count,
+                               unsigned bits, unsigned y, unsigned start, unsigned step) {
+    if (image->png_capture_row) image->png_capture_row(image->context, row, count, bits, y, start, step);
+    if (image->png_color_mode == IPPVIEW_PNG_COLOR_CONVERT)
+        image->png_convert_row(image->context, row, count, bits);
+}
+
+static int load_adam7_row(HANDLE file, struct Adam7Pass* passes, unsigned y, size_t stride,
+                          uint8_t* samples, uint8_t* dest) {
+    size_t filled = 0;
+    for (int p = 0; p < 6; ++p) {
+        struct Adam7Pass* pass = &passes[p];
+        if (!pass->bytes || y % PNG_PASS_ROW_OFFSET(p) != PNG_PASS_START_ROW(p)) continue;
+        OVERLAPPED position = {0};
+        position.Offset = (DWORD)pass->offset;
+        position.OffsetHigh = (DWORD)(pass->offset >> 32);
+        DWORD got = 0;
+        if (!ReadFile(file, samples, pass->bytes, &got, &position) || got != pass->bytes) return 0;
+        scatter_adam7_row(dest, samples, pass);
+        pass->offset += got;
+        filled += got;
+    }
+    return filled == stride;
+}
+
 static int read_adam7(png_structp png, struct PngRead* reader, struct IppViewStreamImage* image,
                       unsigned width, unsigned height, unsigned decoded_bits, const struct IppViewStreamRegion* region) {
     const unsigned left = region ? region->x : 0;
@@ -1031,52 +1123,78 @@ static int read_adam7(png_structp png, struct PngRead* reader, struct IppViewStr
     const unsigned right = left + output_width;
     const unsigned bottom = top + rows;
     const size_t stride = (size_t)output_width * 4;
-    const uint64_t bytes = (uint64_t)stride * rows;
-    uint8_t* pixels = !region && image->target_image ? image->target_image(image->context, width, height) : NULL;
-    if (!pixels) {
+    const unsigned even_rows = (bottom + 1) / 2 - (top + 1) / 2;
+    const uint64_t bytes = (uint64_t)even_rows * stride;
+    uint8_t* target = !region && image->target_image ? image->target_image(image->context, width, height) : NULL;
+    HANDLE file = NULL;
+    if (!target && bytes) {
         MEMORYSTATUSEX memory = {0};
         memory.dwLength = sizeof(memory);
-        if (bytes > 64u * 1024u * 1024u || !GlobalMemoryStatusEx(&memory) ||
-            bytes > memory.ullAvailPhys / 8 || bytes > memory.ullAvailPageFile / 8 ||
-            bytes > memory.ullAvailVirtual / 4) return 0;
-        reader->staging = malloc((size_t)bytes);
-        if (!reader->staging) return 0;
-        pixels = reader->staging;
+        if (bytes <= (64u << 20) && GlobalMemoryStatusEx(&memory) && bytes <= memory.ullAvailPhys / 8 &&
+            bytes <= memory.ullAvailPageFile / 8 && bytes <= memory.ullAvailVirtual / 4)
+            reader->staging = malloc((size_t)bytes);
+        if (!reader->staging) {
+            if (bytes > (2ull << 30) || !image->lock_large || !image->open_scratch ||
+                !image->lock_large(image->context) || image->cancelled(image->context)) return 0;
+            file = image->open_scratch(image->context, bytes);
+            if (!file) return 0;
+            reader->staging = malloc(stride);
+            if (!reader->staging) return 0;
+        }
     }
-    // Read each compact pass once. Only retain the pixels needed by the request.
-    for (int pass = 0; pass < PNG_INTERLACE_ADAM7_PASSES; ++pass) {
-        if (!PNG_PASS_COLS(width, pass)) continue;
-        const unsigned start = PNG_PASS_START_COL(pass);
-        const unsigned step = PNG_PASS_COL_OFFSET(pass);
+
+    struct Adam7Pass passes[6] = {0};
+    uint64_t written = 0;
+    for (int p = 0; p < 6; ++p) {
+        const unsigned count = PNG_PASS_COLS(width, p);
+        if (!count) continue;
+        const unsigned start = PNG_PASS_START_COL(p);
+        const unsigned step = PNG_PASS_COL_OFFSET(p);
         const unsigned first = left > start ? (left - start + step - 1) / step : 0;
-        for (unsigned y = PNG_PASS_START_ROW(pass); y < height; y += PNG_PASS_ROW_OFFSET(pass)) {
+        const unsigned x = start + first * step;
+        struct Adam7Pass* pass = &passes[p];
+        pass->x = x - left;
+        pass->step = step;
+        pass->bytes = x < right ? ((right - x + step - 1) / step) * 4 : 0;
+        pass->offset = written;
+        for (unsigned y = PNG_PASS_START_ROW(p); y < height; y += PNG_PASS_ROW_OFFSET(p)) {
             if (image->cancelled(image->context)) return 0;
             png_read_row(png, reader->row, NULL);
-            if (y < top || y >= bottom || start + first * step >= right) continue;
-            if (image->png_capture_row)
-                image->png_capture_row(image->context, reader->row, PNG_PASS_COLS(width, pass), decoded_bits,
-                                       y, start, step);
-            if (image->png_color_mode == IPPVIEW_PNG_COLOR_CONVERT)
-                image->png_convert_row(image->context, reader->row, PNG_PASS_COLS(width, pass), decoded_bits);
-            uint8_t* dest = pixels + (size_t)(y - top) * stride;
-            if (step == 1) {
-                memcpy(dest, reader->row + (size_t)first * 4, stride);
+            if (y < top || y >= bottom || !pass->bytes) continue;
+            convert_adam7_row(image, reader->row, count, decoded_bits, y, start, step);
+            const uint8_t* samples = reader->row + (size_t)first * 4;
+            if (file) {
+                DWORD done = 0;
+                if (pass->bytes > bytes - written ||
+                    !WriteFile(file, samples, pass->bytes, &done, NULL) || done != pass->bytes) return 0;
+                written += done;
             } else {
-                unsigned x = start + first * step;
-                const uint8_t* sample = reader->row + (size_t)first * 4;
-                for (; x < right; x += step, sample += 4)
-                    memcpy(dest + (size_t)(x - left) * 4, sample, 4);
+                uint8_t* dest = target ? target + y * stride : reader->staging + (y - top) / 2 * stride;
+                scatter_adam7_row(dest, samples, pass);
             }
         }
     }
-    png_read_end(png, NULL);
-    for (unsigned y = 0; y < rows; ++y) {
+    if (file && written != bytes) return 0;
+
+    for (unsigned y = 0; y < height; ++y) {
         if (image->cancelled(image->context)) return 0;
-        const uint8_t* scanline = pixels + (size_t)y * stride;
+        if (y & 1) png_read_row(png, reader->row, NULL);
+        if (y < top || y >= bottom) continue;
+        const uint8_t* scanline;
+        if (y & 1) {
+            convert_adam7_row(image, reader->row, width, decoded_bits, y, 0, 1);
+            scanline = reader->row + (size_t)left * 4;
+            if (target) memcpy(target + y * stride, scanline, stride);
+        } else if (file) {
+            if (!load_adam7_row(file, passes, y, stride, reader->row, reader->staging)) return 0;
+            scanline = reader->staging;
+        } else {
+            scanline = target ? target + y * stride : reader->staging + (y - top) / 2 * stride;
+        }
         if (!region && image->store_row) image->store_row(image->context, y, scanline, stride);
-        if (!image->collect_rows_only)
-            filter_row(&reader->filter, image, scanline, output_width, rows, 4);
+        if (!image->collect_rows_only) filter_row(&reader->filter, image, scanline, output_width, rows, 4);
     }
+    png_read_end(png, NULL);
     return image->collect_rows_only || reader->filter.y == image->height;
 }
 

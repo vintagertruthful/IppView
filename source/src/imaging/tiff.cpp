@@ -179,9 +179,7 @@ bool StripSource::open(const std::filesystem::path& path, unsigned pageIndex, st
 }
 
 PixelBuffer StripSource::read(ImageRegion region, unsigned outWidth, unsigned outHeight, const auto& cancelled) const {
-    if (!outWidth || !outHeight || region.x >= width || region.y >= height ||
-        region.width > width - region.x || region.height > height - region.y ||
-        outWidth > region.width || outHeight > region.height) return {};
+    if (!validTiffRegion(region, width, height, outWidth, outHeight)) return {};
     PixelBuffer result{outWidth, outHeight, {}};
     result.bgra.resize(static_cast<size_t>(outWidth) * outHeight * 4);
     const unsigned stride = region.width * 3;

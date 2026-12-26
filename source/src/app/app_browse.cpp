@@ -219,7 +219,7 @@ void App::rememberPreview(DecodeRequest request, DecodedPreview preview, bool pr
         else preview.image.ippStillSource.reset();
     } else preview.image.ippStillSource.reset();
     preview.diskKey.reset();
-    previewCache_.remember({std::move(request), std::move(preview), std::move(texture)}, preload);
+    previewCache_.remember(std::move(request), std::move(preview), std::move(texture), preload);
 }
 
 void App::cancelPreload() {
@@ -259,7 +259,7 @@ void App::preloadAdjacent() {
     if (!next || (!activeArchive_ && !samePath(files_[*next].parent_path(), current_.parent_path()))) return;
     auto request = collectionRequest(*next);
     const auto limit = activeArchive_ ? archivePreviewLimit : (limitedCpu_ ? 16 : 64) * MiB;
-    if (previewCache_.find(request) || (request.archive &&
+    if (previewCache_.contains(request) || (request.archive &&
         (request.archive.item().status != ArchiveStatus::Ok || request.archive.item().size > limit ||
          (request.archive.item().encrypted && !request.archive.password)))) return;
     if (request.rawMode == RawMode::Full) return;

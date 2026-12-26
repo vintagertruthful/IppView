@@ -177,20 +177,23 @@ std::wstring shellImageIcon() {
     return L"shell32.dll,-16823";
 }
 
-// Explorer uses the class name for its Type column, independently of ApplicationName.
-// A shared legacy ProgID cannot name one particular format.
-std::wstring fileTypeName(std::wstring_view extension) {
-    const bool chinese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
-    if (extension.empty()) return chinese ? L"图片" : L"Image";
-    auto format = extension.substr(1);
-    if (format == L"jpg" || format == L"jpe" || format == L"jfif") format = L"jpeg";
-    if (format == L"tif") format = L"tiff";
-    std::wstring label(format);
+// Only Explorer's type label folds aliases. Each extension keeps its own ProgID.
+std::wstring formatLabel(std::wstring_view extension) {
+    std::wstring label(extension.substr(1));
     for (auto& c : label) {
         if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
     }
-    if (format == L"ico") return label + (chinese ? L" 图标" : L" Icon");
-    if (format == L"cur" || format == L"ani") return label + (chinese ? L" 光标" : L" Cursor");
+    if (label == L"JPG" || label == L"JPE" || label == L"JFIF") return L"JPEG";
+    if (label == L"TIF") return L"TIFF";
+    return label;
+}
+
+std::wstring fileTypeName(std::wstring_view extension, bool chinese) {
+    // The shared legacy ProgID cannot name one particular format.
+    if (extension.empty()) return chinese ? L"图片" : L"Image";
+    const auto label = formatLabel(extension);
+    if (label == L"ICO") return label + (chinese ? L" 图标" : L" Icon");
+    if (label == L"CUR" || label == L"ANI") return label + (chinese ? L" 光标" : L" Cursor");
     return label + (chinese ? L" 图片" : L" Image");
 }
 
@@ -198,7 +201,7 @@ LSTATUS registerType(const std::filesystem::path& exe, HKEY root, const std::wst
                      std::wstring_view extension = {}) {
     const auto key = classes + id;
     const auto icon = L"\"" + exe.wstring() + L"\",0";
-    const auto label = fileTypeName(extension);
+    const auto label = fileTypeName(extension, PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE);
     for (const auto& [path, name, value] : {
         std::tuple<std::wstring, const wchar_t*, std::wstring>{key, nullptr, label},
         {key, L"FriendlyTypeName", label},

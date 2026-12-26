@@ -588,13 +588,18 @@ bool Renderer::setDetail(const PixelBuffer& pixels, DetailRegion location, std::
     const bool replace = !textureBudget && location.bytes() + detail_.bytes() > pairLimit;
     if ((replace || location.bytes() > regionByteLimit) && !pixels.linear) {
         previousDetail_ = {};
-        if (detail_.bitmap && detail_.region.width == pixels.width && detail_.region.height == pixels.height &&
-            (usesWarp() ? SUCCEEDED(detail_.bitmap->CopyFromMemory(nullptr, pixels.bgra.data(), pixels.width * 4)) :
-                          uploadRows(detail_.bitmap.Get(), pixels))) {
-            detail_.region = location;
-            detail_.linear.Reset();
-            detail_.generation = generation;
-            return true;
+        if (detail_.bitmap && detail_.region.width == pixels.width && detail_.region.height == pixels.height) {
+            // An upload can fail after writing some rows. Retire the old coordinates
+            // before touching the texture, even if allocating a replacement fails too.
+            auto bitmap = std::move(detail_.bitmap);
+            detail_ = {};
+            const bool copied = usesWarp() ?
+                SUCCEEDED(bitmap->CopyFromMemory(nullptr, pixels.bgra.data(), pixels.width * 4)) :
+                uploadRows(bitmap.Get(), pixels);
+            if (copied) {
+                detail_ = {location, std::move(bitmap), {}, generation};
+                return true;
+            }
         }
     }
     if (textureBudget) {

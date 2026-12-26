@@ -109,7 +109,7 @@ bool App::uploadDetail(const PixelBuffer& pixels, DetailRegion detail, std::uint
                              prefs_.cache == CacheMode::Memory && !limitedCpu_ && !pixels.linear;
     if (!renderer_->setDetail(pixels, detail, generation, ippStill ? ippStillGpuDetailBudget : 0,
                               !ippStill || prefs_.cache != CacheMode::Disabled, readingPair)) {
-        if (ippStill && !renderer_->hasDetail()) {
+        if (!renderer_->hasDetail()) {
             activeDetail_.reset();
             detailPresented_ = false;
             invalidateCanvas();
@@ -197,6 +197,18 @@ void App::cancelDetailRequest() {
     if (pendingDetail_->submittedAt && image_.regionDecoder == RegionDecoder::IppStill) ++ippStillDetailStats_.cancelled;
     if (details_) details_->cancel();
     pendingDetail_.reset();
+}
+
+// Changing the source also invalidates pending writes and CPU cache keys.
+// Suspending the same image for reading only needs clearDetail(true).
+void App::clearSourceCaches() {
+    archivePreview_.reset();
+    pendingDiskPreview_.reset();
+    diskPreviewHit_ = false;
+    diskDetailHits_ = 0;
+    cancelPngCache();
+    clearDetail();
+    clearIppStillDetailCache();
 }
 
 void App::clearDetail(bool retain) {
@@ -319,7 +331,8 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
     bool scaledPan = false;
     if (ippStill && prefs_.cache == CacheMode::Memory && view_.mode == ZoomMode::Manual &&
         scale < .6f && !reading() && !requested.native() &&
-        !planDetail(visible, image_.width, image_.height, scale).native()) {
+        // Only motion changes the padding relative to the settled IppStill plan.
+        (!moving || !planDetail(visible, image_.width, image_.height, scale).native())) {
         if (const auto crop = scaledPanDetail(visible, image_.width, image_.height, scale,
                                               prefs_.wheelZoomPercent, dragging_ && previous ? &*previous : nullptr)) {
             requested = *crop;
@@ -418,6 +431,9 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
 void App::queueDetail(DetailRegion requested, DetailRegion needed, ImageRegion visible,
                       DetailPlanFlags flags, bool cachedRows, UINT delay) {
     const bool photoshopReading = reading() && image_.regionDecoder == RegionDecoder::Photoshop;
+    // A progressive crop needs every scan of the image. Keep drawing the preview
+    // and cached crops until the pointer pauses. Mouse-up schedules immediately.
+    const bool deferProgressive = deferProgressiveDetail();
     if (pendingDetail_) {
         const auto action = pendingDetail_->action(needed, visible, flags.moving || photoshopReading, delay);
         // Changing the crop must not restart a whole-image decode.
@@ -430,6 +446,7 @@ void App::queueDetail(DetailRegion requested, DetailRegion needed, ImageRegion v
         switch (action) {
         case PendingAction::Keep:
         case PendingAction::Submit:
+            if (deferProgressive && !pendingDetail_->submittedAt) break;
             pendingDetail_->refreshAfterCompletion = false;
             if (action == PendingAction::Submit) requestDetail();
             return;
@@ -453,6 +470,7 @@ void App::queueDetail(DetailRegion requested, DetailRegion needed, ImageRegion v
         pendingDetail_ = PendingDetail{requested, Clock::now(), std::nullopt};
         invalidateBar();
     }
+    if (deferProgressive && SetTimer(window, detailTimer, viewMotionIdleMs, nullptr)) return;
     const DetailTiming timing{
         .flags = flags, .reading = reading(), .retainedNative = image_.ippStillSource && requested.native(),
         .cachedRows = cachedRows, .expensivePng = expensivePngDetail(),
@@ -503,6 +521,7 @@ void App::requestDetail() {
     request.advancedColor = (ippStill || hdrDetail) ? renderer_->hasLinearImage() : renderer_->usingLinearImage();
     if (!activeArchive_ && prefs_.cache == CacheMode::Disk) request.diskOptions = configuredDiskCache();
     if (smoke_.hold && reading()) ++smokeReadingRequests_;
+    if (smoke_.hold && request.decoder == RegionDecoder::Jpeg) ++smokeJpegDetailRequests_;
     if (reading() && request.decoder == RegionDecoder::Photoshop && prefs_.cache == CacheMode::Memory &&
         detail.native() && !request.advancedColor && readingPixels_) {
         request.previousRegion = readingBand_;
@@ -568,18 +587,36 @@ void App::submitDiskWrite(DiskCacheWrite write, bool region) {
     }
 }
 
+void App::cancelPngCache() {
+    if (pngCache_) pngCache_->cancel();
+    pngCacheStarted_ = false;
+    pngCacheAttempts_ = pngDiskDetailMisses_ = 0;
+}
+
 void App::schedulePngCache() {
+    // Allow one retry, after another five slow misses. A full disk must not
+    // cause an expensive whole-file request on every pan.
+    if (activeArchive_ || prefs_.cache != CacheMode::Disk || pngCacheStarted_ || !presentedMs_ ||
+        pngDiskDetailMisses_ < 5 || pngCacheAttempts_ >= 2 || image_.regionDecoder != RegionDecoder::Png) return;
     const auto options = configuredDiskCache();
-    if (activeArchive_ || prefs_.cache != CacheMode::Disk || pngCacheStarted_ || !presentedMs_ || pngDiskDetailMisses_ < 5 ||
-        image_.regionDecoder != RegionDecoder::Png || !wantsPngDiskCache(image_.width, image_.height, options)) return;
-    pngCacheStarted_ = true;
+    if (!wantsPngDiskCache(image_.width, image_.height, options)) return;
+    ++pngCacheAttempts_;
+    pngDiskDetailMisses_ = 0;
     const bool transposed = image_.exifOrientation >= 5;
     try {
         if (!pngCache_) pngCache_ = std::make_unique<PngCacheWorker>(window, pngCacheReady, buildPngDiskCache);
-        pngCache_->submit({current_, transposed ? image_.height : image_.width,
-                           transposed ? image_.width : image_.height, image_.fileBytes,
-                           image_.modified, image_.colorManaged && !image_.decodedColor, image_.pngRows, 0,
-                           prefs_.embeddedIcc});
+        pngCache_->submit({
+            .path = current_,
+            .width = transposed ? image_.height : image_.width,
+            .height = transposed ? image_.width : image_.height,
+            .fileBytes = image_.fileBytes,
+            .modified = image_.modified,
+            .colorManaged = image_.colorManaged && !image_.decodedColor,
+            .source = image_.pngRows,
+            .mapPngColor = prefs_.embeddedIcc,
+            .diskOptions = options,
+        });
+        pngCacheStarted_ = true;
     } catch (const std::exception&) {
         // Current preview and direct region reads remain available.
     }
@@ -588,7 +625,16 @@ void App::schedulePngCache() {
 void App::applyPngCache() {
     if (!pngCache_) return;
     auto completed = pngCache_->take();
-    if (!completed || !completed->second) return;
+    if (!completed) return;
+    const auto& request = completed->first;
+    if (!completed->second || activeArchive_ || prefs_.cache != CacheMode::Disk ||
+        request.diskOptions != configuredDiskCache() || request.path != current_ ||
+        request.fileBytes != image_.fileBytes || request.modified != image_.modified ||
+        request.mapPngColor != prefs_.embeddedIcc || image_.regionDecoder != RegionDecoder::Png) {
+        pngCacheStarted_ = false;
+        pngDiskDetailMisses_ = 0;
+        return;
+    }
     image_.pngRows = std::move(completed->second);
     if (pendingDetail_ && !pendingDetail_->submittedAt) requestDetail();
 }

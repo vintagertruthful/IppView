@@ -39,7 +39,6 @@ AnimationBar::AnimationBar(HWND owner, HWND canvas, std::function<void(Animation
 
 AnimationBar::~AnimationBar() {
     if (IsWindow(window_)) DestroyWindow(window_);
-    releaseSurface();
     if (font_) DeleteObject(font_);
 }
 
@@ -287,42 +286,14 @@ void AnimationBar::requestRedraw() {
     if (opacity_ && !redrawQueued_) redrawQueued_ = PostMessageW(window_, redrawMessage, 0, 0) != FALSE;
 }
 
-bool AnimationBar::makeSurface(SIZE size) {
-    if (bitmap_ && surfaceSize_.cx == size.cx && surfaceSize_.cy == size.cy) return true;
-    releaseSurface();
-    if (size.cx <= 0 || size.cy <= 0) return false;
-    surface_ = CreateCompatibleDC(nullptr);
-    if (!surface_) return false;
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = size.cx;
-    info.bmiHeader.biHeight = -size.cy;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    void* buffer{};
-    bitmap_ = CreateDIBSection(surface_, &info, DIB_RGB_COLORS, &buffer, nullptr, 0);
-    if (!bitmap_) { releaseSurface(); return false; }
-    oldBitmap_ = SelectObject(surface_, bitmap_);
-    pixels_ = static_cast<std::uint32_t*>(buffer);
-    surfaceSize_ = size;
-    return true;
-}
-
-void AnimationBar::releaseSurface() {
-    if (oldBitmap_) SelectObject(surface_, std::exchange(oldBitmap_, nullptr));
-    if (bitmap_) DeleteObject(std::exchange(bitmap_, nullptr));
-    if (surface_) DeleteDC(std::exchange(surface_, nullptr));
-    surfaceSize_ = {};
-    pixels_ = nullptr;
-}
-
 void AnimationBar::present() {
-    if (!opacity_ || (dirty_ && !render()) || !surface_) return;
+    if (!opacity_ || (dirty_ && !render()) || !surface_.dc) return;
     const unsigned fullOpacity = contrast_ ? 255 : 234;
     const auto alpha = static_cast<BYTE>(std::max(1u, (opacity_ * fullOpacity + 127) / 255));
     BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
     POINT source{};
-    if (UpdateLayeredWindow(window_, nullptr, nullptr, &surfaceSize_, surface_, &source, 0, &blend, ULW_ALPHA) &&
+    SIZE size = surface_.size();
+    if (UpdateLayeredWindow(window_, nullptr, nullptr, &size, surface_.dc, &source, 0, &blend, ULW_ALPHA) &&
         !IsWindowVisible(window_)) ShowWindow(window_, SW_SHOWNA);
 }
 
@@ -353,14 +324,14 @@ COLORREF AnimationBar::textColor() const {
 
 bool AnimationBar::render() {
     const SIZE size{bounds_.right - bounds_.left, bounds_.bottom - bounds_.top};
-    if (!makeSurface(size)) return false;
+    if (!surface_.resize(size)) return false;
     const RECT rect{0, 0, size.cx, size.cy};
     const auto surfaceColor = background();
-    fill(surface_, rect, surfaceColor);
+    fill(surface_.dc, rect, surfaceColor);
     std::wstring text = std::to_wstring(sliderIndex_ + 1) + L" / " + std::to_wstring(count_);
     if (seeking_ && !scrubbing_) text += L"  …";
     const auto font = font_ ? font_ : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-    drawUiTextOnSurface(surface_, font, countBox_, text, textColor(), surfaceColor, DT_RIGHT);
+    drawUiTextOnSurface(surface_.dc, font, countBox_, text, textColor(), surfaceColor, DT_RIGHT);
     if (mode_ == AnimationBarPlacement::Free) {
         const LONG x = size.cx / 2, y = dip(20);
         const COLORREF grip = contrast_ ? textColor() : dark_ ? RGB(146, 153, 166) : RGB(107, 119, 136);
@@ -368,12 +339,12 @@ bool AnimationBar::render() {
     }
     for (size_t i = 0; i < buttons_.size(); ++i) drawButton(i);
     drawSlider();
-    drawKeyboardFocus(slider_, surface_, sliderBox_, textColor());
+    drawKeyboardFocus(slider_, surface_.dc, sliderBox_, textColor());
     GdiFlush();
     const float radius = dip(preferredCornerDiameter(CornerTarget::AnimationBar)) / 2.0f;
     // UpdateLayeredWindow expects premultiplied BGRA, including on partially covered corners.
     for (int y = 0; y < size.cy; ++y) for (int x = 0; x < size.cx; ++x) {
-        auto& pixel = pixels_[static_cast<size_t>(y) * size.cx + x];
+        auto& pixel = surface_.row(y)[x];
         const unsigned n = roundedCoverage(rect, radius, x, y);
         if (n == sampleCount) {
             pixel |= 0xff000000;
@@ -391,10 +362,10 @@ void AnimationBar::drawRounded(RECT rect, float radius, COLORREF color) {
     radius = std::min({radius, (rect.right - rect.left) / 2.0f, (rect.bottom - rect.top) / 2.0f});
     if (radius <= 0) return;
     GdiFlush();
-    for (int y = std::max(0L, rect.top); y < std::min(surfaceSize_.cy, rect.bottom); ++y) {
-        for (int x = std::max(0L, rect.left); x < std::min(surfaceSize_.cx, rect.right); ++x) {
+    for (int y = std::max(0L, rect.top); y < std::min<LONG>(surface_.height, rect.bottom); ++y) {
+        for (int x = std::max(0L, rect.left); x < std::min<LONG>(surface_.width, rect.right); ++x) {
             const auto n = roundedCoverage(rect, radius, x, y);
-            auto& pixel = pixels_[static_cast<size_t>(y) * surfaceSize_.cx + x];
+            auto& pixel = surface_.row(y)[x];
             const auto blend = [n](unsigned first, unsigned second) {
                 return (first * (sampleCount - n) + second * n + sampleCount / 2) / sampleCount;
             };
@@ -444,8 +415,8 @@ void AnimationBar::drawButton(size_t index) {
         }
         drawRounded(rect, static_cast<float>(dip(18)), surface);
     } else if (hot) drawRounded(rect, static_cast<float>(dip(ui::buttonDiameter / 2)), surface);
-    drawChromeGlyph(surface_, rect, glyphs[index], dpi_, ink, surface);
-    drawKeyboardFocus(button, surface_, rect, ink);
+    drawChromeGlyph(surface_.dc, rect, glyphs[index], dpi_, ink, surface);
+    drawKeyboardFocus(button, surface_.dc, rect, ink);
 }
 
 LRESULT CALLBACK AnimationBar::windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -464,9 +435,9 @@ LRESULT CALLBACK AnimationBar::windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return 0;
     }
     case WM_PRINTCLIENT:
-        if ((!self->dirty_ || self->render()) && self->surface_)
-            BitBlt(reinterpret_cast<HDC>(wp), 0, 0, self->surfaceSize_.cx, self->surfaceSize_.cy,
-                   self->surface_, 0, 0, SRCCOPY);
+        if ((!self->dirty_ || self->render()) && self->surface_.dc)
+            BitBlt(reinterpret_cast<HDC>(wp), 0, 0, self->surface_.width, self->surface_.height,
+                   self->surface_.dc, 0, 0, SRCCOPY);
         return 0;
     case redrawMessage:
         self->redrawQueued_ = false;

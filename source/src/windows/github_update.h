@@ -1,5 +1,6 @@
 #pragma once
 
+#include <windows.h>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -23,5 +24,7 @@ UpdateError checkGitHubUpdate(std::wstring_view currentVersion, bool portable,
 UpdateError downloadGitHubUpdate(const ReleaseUpdate& release, const std::filesystem::path& target,
                                  const std::atomic_bool& cancelled, const std::function<void(unsigned)>& progress);
 bool verifyUpdateFile(const std::filesystem::path& path, std::wstring_view sha256, std::uint64_t bytes);
+// The caller keeps the handle pinned. On success its next read starts at byte zero.
+bool verifyAndRewindUpdateFile(HANDLE file, const ReleaseUpdate& release);
 
 } // namespace ippview

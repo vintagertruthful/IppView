@@ -166,6 +166,7 @@ struct Preferences {
     bool visionToolbar = true;
     bool livePhotoPlayback = true;
     std::wstring ocrExternal;
+    std::wstring ocrLanguage = L"auto";
     bool menuCopy = true;
     bool menuFiles = true;
     bool menuOutput = false;

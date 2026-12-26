@@ -82,13 +82,22 @@ ExportResult exportFullPicture(const FullPictureExport& job, const std::atomic<s
     auto request = job.input;
     request.generation = job.generation;
 #ifdef IPPVIEW_JXL
-    if (job.nativeRows && !job.compressionBytes && job.sourceRevision) {
+    auto rows = job.nativeRows;
+    // An ordinary JXL can fit the decoder's canvas but exceed the full-picture budget.
+    // Build its row cache only when a lossless, full-size export actually needs it.
+    if (!rows && !job.compressionBytes && job.sourceRevision && !request.archive && !request.page &&
+        std::uint64_t{job.width} * job.height > fullPictureByteLimit / 4 &&
+        _wcsicmp(request.path.extension().c_str(), L".jxl") == 0) {
+        if (const auto revision = fileRevision(request.path))
+            rows = makeJxlRows(job.width, job.height, request.autoExif, *revision);
+    }
+    if (rows && !job.compressionBytes && job.sourceRevision) {
         const auto& view = job.orientation;
         const bool sideways = (view.turns & 1) != 0;
         const unsigned width = sideways ? job.height : job.width, height = sideways ? job.width : job.height;
         RegionRequest region{.path = request.path, .width = job.width, .height = job.height,
                              .fileBytes = job.sourceRevision->bytes, .decoder = RegionDecoder::Rows,
-                             .generation = job.generation, .embeddedIcc = request.embeddedIcc, .nativeRows = job.nativeRows};
+                             .generation = job.generation, .embeddedIcc = request.embeddedIcc, .nativeRows = std::move(rows)};
         const auto bands = [&](unsigned top, unsigned count) {
             const bool reverse = ((view.turns & 2) != 0) != view.flipY;
             const unsigned start = reverse ? height - top - count : top;
@@ -356,8 +365,7 @@ void App::paste() {
     preparedGraphics_.reset();
     hideFirstFrame();
     folders_->cancel();
-    if (pngCache_) pngCache_->cancel();
-    clearDetail();
+    clearSourceCaches();
     cancelArchiveScan();
     activeArchive_ = {};
     current_.clear();
@@ -366,7 +374,7 @@ void App::paste() {
     files_.clear();
     thumbnailStrip_->reset();
     index_ = page_ = 0;
-    loading_ = scanning_ = selectingFolder_ = folderScanDeferred_ = pngCacheStarted_ = false;
+    loading_ = scanning_ = selectingFolder_ = folderScanDeferred_ = false;
     error_.clear();
     presentedMs_ = 1;
     clearVision();
@@ -667,15 +675,13 @@ void App::prepareFileChange() {
     cancelQueuedBrowse();
     stopAnimation();
     animationWorker_.reset();
-    clearDetail();
-    clearIppStillDetailCache();
+    clearSourceCaches();
     if (details_) ippStillDetailStats_.staleDiscarded += details_->discardedResults();
     details_.reset();
     pngCache_.reset();
     image_.pngRows.reset();
     image_.pngViewportRows.reset();
     image_.ippStillSource.reset();
-    pngCacheStarted_ = false;
     cancelPreviewWork();
     folders_->cancel();
     scanning_ = selectingFolder_ = folderScanDeferred_ = false;

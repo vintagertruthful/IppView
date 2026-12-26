@@ -8,7 +8,7 @@ namespace ippview {
 // All timers below belong to the main window. onTimer's switch enforces unique IDs.
 enum MainTimer : UINT_PTR {
     smokeTimer = 1, detailTimer, toolbarTimer, animationTimer, preloadTimer, playbackTimer, titleTimer, browseTimer,
-    toolbarFadeTimer, slideTimer, boundaryTimer, loadingIndicatorTimer, resizeCueTimer, readingScrollTimer,
+    toolbarFadeTimer, slideTimer, boundaryTimer, previewRecoveryTimer, resizeCueTimer, readingScrollTimer,
     readingUiTimer, visionScanTimer, viewMotionTimer, sourceRevisionTimer, startupTransitionTimer, preloadNativeTimer, progressTimer,
     updateStartupTimer, updatePollTimer,
 };

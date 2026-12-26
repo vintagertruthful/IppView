@@ -1,5 +1,4 @@
 #include "portable_update.h"
-#include "github_update.h"
 #include "win_handle.h"
 
 #ifdef IPPVIEW_ZIP
@@ -553,22 +552,8 @@ bool sameBytes(HANDLE left, HANDLE right) {
     } while (n);
     return true;
 }
-#endif
-} // namespace
 
-bool startPortableUpdate(const fs::path& zip, Text sha256, std::uint64_t bytes, Text version) try {
-#ifdef IPPVIEW_ZIP
-    if (version.empty() || version.size() > 17 || version.find_first_not_of(L"0123456789.") != Text::npos) return false;
-    const auto exe = imagePath(GetCurrentProcess()), app = exe.parent_path();
-    const auto root = pinDirectory(app);
-    if (!root || !resolved(root.get(), app) || exe.filename() != viewerName || !portable(app)) return false;
-    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
-    const auto package = takeHandle(CreateFileW(zip.c_str(), GENERIC_READ, FILE_SHARE_READ, &security, OPEN_EXISTING,
-                                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    const auto download = pinDirectory(zip.parent_path());
-    if (!download || !regular(package.get()) || !resolved(package.get(), zip) ||
-        !verifyUpdateFile(zip, sha256, bytes)) return false;
-
+bool stageHelper(const fs::path& exe, const fs::path& app, HANDLE package, Text version) {
     std::wstring name(stagePrefix);
     unsigned char nonce[16];
     if (BCryptGenRandom(nullptr, nonce, sizeof(nonce), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return false;
@@ -589,12 +574,40 @@ bool startPortableUpdate(const fs::path& zip, Text sha256, std::uint64_t bytes, 
     };
     const auto source = lock(exe), copy = lock(stage.helper);
     if (!regular(source.get()) || !regular(copy.get()) || !sameBytes(source.get(), copy.get())) return false;
-    stage.transferred = launch(stage.helper, app, package.get(), version);
+    if (!SetHandleInformation(package, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) return false;
+    stage.transferred = launch(stage.helper, app, package, version);
     return stage.transferred;
-#else
-    return false;
+}
 #endif
-} catch (...) { return false; }
+} // namespace
+
+UpdateError startPortableUpdate(const fs::path& zip, const ReleaseUpdate& release) try {
+#ifdef IPPVIEW_ZIP
+    // Keep the download pinned through the handshake. The child inherits this
+    // exact file object, including the position left by the digest check.
+    const auto download = pinDirectory(zip.parent_path());
+    const auto package = takeHandle(CreateFileW(zip.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!package) {
+        const auto error = GetLastError();
+        if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) return UpdateError::Busy;
+        return UpdateError::Integrity;
+    }
+    if (!verifyAndRewindUpdateFile(package.get(), release)) return UpdateError::Integrity;
+    if (!download || !regular(package.get()) || !resolved(package.get(), zip)) return UpdateError::Busy;
+
+    const auto& version = release.version;
+    if (version.empty() || version.size() > 17 || version.find_first_not_of(L"0123456789.") != Text::npos)
+        return UpdateError::Busy;
+    const auto exe = imagePath(GetCurrentProcess()), app = exe.parent_path();
+    const auto root = pinDirectory(app);
+    if (!root || !resolved(root.get(), app) || exe.filename() != viewerName || !portable(app))
+        return UpdateError::Busy;
+    return stageHelper(exe, app, package.get(), version) ? UpdateError::None : UpdateError::Busy;
+#else
+    return UpdateError::Busy;
+#endif
+} catch (...) { return UpdateError::Busy; }
 
 std::optional<int> portableUpdateCommand(Text command) try {
     const bool apply = command.starts_with(applyOption);

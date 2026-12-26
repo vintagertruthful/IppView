@@ -1,6 +1,7 @@
 #include "app.h"
 #include "localization.h"
 #include "ui_font.h"
+#include "window_activation.h"
 #include <commctrl.h>
 #include <numbers>
 #include <windowsx.h>
@@ -20,6 +21,14 @@ constexpr ULONGLONG readingCloseDelay = 300;
 constexpr ULONGLONG readingTimedDim = 2400, readingTimedHide = 4900, readingTimedFade = 180;
 constexpr int readingDragGutter = 22;
 constexpr int reminderTipHeight = 7;
+// Button offsets in DIPs relative to the reading group. Keep the separator
+// and the panel width tied to the same geometry used for hit targets.
+constexpr int widthLeft = 4;
+constexpr int lockLeft = widthLeft + 30;
+constexpr int borderlessLeft = lockLeft + 30;
+constexpr int exitSeparator = borderlessLeft + 32;
+constexpr int exitLeft = exitSeparator + 5;
+constexpr int readingGroupWidth = exitLeft + 28 + 4;
 
 // A 45-degree edge cuts a triangular area off a pixel. Inset by one physical
 // pixel normal to the edge, matching the straight sides of the layered frame.
@@ -61,9 +70,10 @@ bool App::isReadingButton(HWND button) const {
 }
 
 void App::layoutReadingHint() {
-    if (!canvasRead_ || !readingButtons_.back() || !renderer_) return;
+    if (!canvasRead_ || !readingButtons_.exit || !renderer_) return;
     const bool controls = hasImage() && reading() && !IsIconic(window);
-    const bool hint = hasImage() && !reading() && readingHint_ && !slideshow_ && !IsIconic(window);
+    const bool browsing = hasImage() && !reading() && !slideshow_ && !IsIconic(window);
+    const bool hint = browsing && readingHint_;
     const auto size = canvasSize();
     const bool vision = prefs_.visionToolbar && hasImage() && !loading_ && !slideshow_ && (!inWebtoon() || webtoon_->ready());
     const bool qr = vision && !qrResults_.empty();
@@ -76,12 +86,15 @@ void App::layoutReadingHint() {
     const int sortLeft = visionWidth + (hdr ? 40 : 0);
     const int toolWidth = sortLeft + (sort ? 30 : 0);
     readingGroupStart_ = toolWidth + (toolWidth && (controls || hint) ? 6 : 0);
-    const int total = dip(gutter + readingGroupStart_ + (controls ? 103 : hint ? 36 : 8));
+    // Reuse the same toggle in tab order after the optional long-image shortcut.
+    const int toggleLeft = controls ? borderlessLeft : 4 + 30 * hint;
+    const int groupWidth = controls ? readingGroupWidth : 8 + 30 * (browsing + hint);
+    const int total = dip(gutter + readingGroupStart_ + groupWidth);
     const int height = dip(36);
     const auto nav = overview();
     readingNavigatorBounds_ = nav ? std::optional{nav->panel} : std::nullopt;
     const auto bounds = readingStripBounds(total, height);
-    if ((!hint && !controls && !toolWidth) || total + dip(16) > size.x || bounds.bottom >= size.y) {
+    if ((!browsing && !controls && !toolWidth) || total + dip(16) > size.x || bounds.bottom >= size.y) {
         suppressReadingReveal();
         readingPanelBounds_ = {};
         readingActivePanel_ = nullptr;
@@ -131,10 +144,11 @@ void App::layoutReadingHint() {
     if (hdr) EnableWindow(hdrButton_, canOutputHdr());
     place(folderSortButton_, sortLeft + 4, sort);
     place(canvasRead_, readingGroupStart_ + 4, hint);
-    place(readingButtons_[0], readingGroupStart_ + 4, controls);
-    place(readingButtons_[1], readingGroupStart_ + 34, controls);
-    place(readingButtons_[2], readingGroupStart_ + 71, controls);
-    EnableWindow(readingButtons_[0], !readingLocked_);
+    place(readingButtons_.width, readingGroupStart_ + widthLeft, controls);
+    place(readingButtons_.lock, readingGroupStart_ + lockLeft, controls);
+    place(readingButtons_.borderless, readingGroupStart_ + toggleLeft, browsing || controls);
+    place(readingButtons_.exit, readingGroupStart_ + exitLeft, controls);
+    EnableWindow(readingButtons_.width, !readingLocked_);
     if (readingExpanded_) presentReadingOverlay(parent, readingBodyAlpha_);
     updateReadingUi();
 }
@@ -157,8 +171,9 @@ std::wstring App::readingTooltipText(HWND button) const {
         return tr(hdrRequested_ ? L"HDR · 点击关闭" : L"HDR · 点击开启");
     }
     if (button == canvasRead_) return tr(L"长图阅读");
-    if (button == readingButtons_[1]) return tr(readingLocked_ ? L"已锁定（点击解锁）" : L"锁定当前宽度");
-    if (button == readingButtons_[2]) return tr(inWebtoon() ? L"退出条漫连续阅读（Esc）" : L"退出长图阅读（Esc）");
+    if (button == readingButtons_.lock) return tr(readingLocked_ ? L"已锁定（点击解锁）" : L"锁定当前宽度");
+    if (button == readingButtons_.borderless) return tr(borderless_ ? L"退出无边框模式" : L"无边框模式");
+    if (button == readingButtons_.exit) return tr(inWebtoon() ? L"退出条漫连续阅读（Esc）" : L"退出长图阅读（Esc）");
     std::wstring text = tr(L"阅读宽度");
     text += uiLanguage() == Language::English ? L": " : L"：";
     if (inWebtoon() ? webtoonWidth_.has_value() : view_.readingScale > 0)
@@ -250,7 +265,7 @@ std::pair<Point, ReadingEdge> App::readingDock() const {
                 static_cast<ReadingEdge>(i)};
     }
     float center = area.right - dip(65);
-    if (captionHeight_ && IsWindowVisible(captionPin_)) {
+    if (prefs_.readingTools != ReadingToolsMode::Timed && captionHeight_ && IsWindowVisible(captionPin_)) {
         RECT pin{}, more{};
         GetWindowRect(captionPin_, &pin);
         GetWindowRect(captionMore_, &more);
@@ -330,14 +345,16 @@ void App::positionReadingPanel(HWND panel, Rect bounds) {
                  SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
-void App::moveReadingTools(HWND panel) {
+void App::moveReadingTools(HWND panel, POINT client) {
     if (!readingToolGrab_) return;
-    POINT point{};
-    GetCursorPos(&point);
-    ScreenToClient(canvas, &point);
+    // Use the position of this captured mouse event, even when the pointer has moved on.
+    MapWindowPoints(panel, canvas, &client, 1);
     const int width = readingPanelBounds_.right - readingPanelBounds_.left;
     const int height = readingPanelBounds_.bottom - readingPanelBounds_.top;
-    readingDragCenter_ = Point{point.x - readingToolGrab_->x, point.y - readingToolGrab_->y};
+    const Point center{client.x - readingToolGrab_->x, client.y - readingToolGrab_->y};
+    if (center.x == readingPanelBounds_.left + width / 2.0f &&
+        center.y == readingPanelBounds_.top + height / 2.0f) return;
+    readingDragCenter_ = center;
     positionReadingPanel(panel, readingStripBounds(width, height));
 }
 
@@ -374,6 +391,7 @@ void App::setReadingExpanded(bool expanded) {
     readingLeftAt_ = 0;
     readingBodyAlpha_ = 255;
     if (expanded) {
+        if (borderless_ && reading()) revealBorderlessTitle();
         if (prefs_.readingTools == ReadingToolsMode::Movable && readingActivePanel_)
             positionReadingPanel(readingActivePanel_, readingStripBounds(readingPanelBounds_.right - readingPanelBounds_.left,
                                                                         readingPanelBounds_.bottom - readingPanelBounds_.top));
@@ -442,9 +460,7 @@ void App::updateReadingUi() {
                                    std::abs(readingTipSuppressedAt_->y - point.y) > 2))
         readingTipSuppressedAt_.reset();
     const auto root = GetAncestor(WindowFromPoint(point), GA_ROOT);
-    // During activation Windows can briefly have no foreground HWND.
-    auto foreground = GetForegroundWindow();
-    if (!foreground) foreground = GetActiveWindow();
+    const auto foreground = foregroundOrActiveWindow();
     const bool floating = panel == readingPopup_;
     const bool active = IsWindowEnabled(window) && (foreground == window || foreground == panel);
     const bool overReminder = readingReminder_ && root == readingReminder_;
@@ -454,8 +470,16 @@ void App::updateReadingUi() {
     const Point local{static_cast<float>(client.x), static_cast<float>(client.y)};
     auto grip = readingGripBounds();
     const bool timed = prefs_.readingTools == ReadingToolsMode::Timed;
-    if (timed) grip = {static_cast<float>(readingPanelBounds_.left), static_cast<float>(readingPanelBounds_.top),
-                      static_cast<float>(readingPanelBounds_.right), static_cast<float>(readingPanelBounds_.top + dip(15))};
+    if (timed) {
+        // Keep the visible tab and the whole former strip reachable, including the gap between them.
+        const auto& box = readingPanelBounds_;
+        if (reading()) {
+            grip.left = std::min(grip.left, static_cast<float>(box.left));
+            grip.right = std::max(grip.right, static_cast<float>(box.right));
+            grip.bottom = std::max(grip.bottom, static_cast<float>(box.bottom));
+        } else grip = {static_cast<float>(box.left), static_cast<float>(box.top),
+                       static_cast<float>(box.right), static_cast<float>(box.top + dip(15))};
+    }
     grip.left -= dip(8);
     grip.right += dip(8);
     grip.top -= dip(4);
@@ -601,19 +625,19 @@ void App::openReadingWidths() {
     AppendMenuW(menu, MF_STRING, ReadingSaveDefault, tr(L"设为默认阅读宽度"));
     AppendMenuW(menu, MF_STRING, ReadingRestoreDefault, tr(L"恢复默认阅读宽度"));
     RECT anchor{};
-    if (!IsWindowVisible(readingButtons_[0]) || !GetWindowRect(readingButtons_[0], &anchor)) {
+    if (!IsWindowVisible(readingButtons_.width) || !GetWindowRect(readingButtons_.width, &anchor)) {
         POINT point{std::max(0, static_cast<int>(canvasSize().x) - dip(145)), readingControlsTop() + dip(36)};
         ClientToScreen(canvas, &point);
         anchor.left = point.x;
         anchor.bottom = point.y;
     }
     hideReadingTooltip(true);
-    readingMenuOpen_ = readingButtons_[0];
-    InvalidateRect(readingButtons_[0], nullptr, FALSE);
+    readingMenuOpen_ = readingButtons_.width;
+    InvalidateRect(readingButtons_.width, nullptr, FALSE);
     updateReadingUi();
     trackMenu(menu, {anchor.left - dip(4), anchor.bottom + dip(10)});
     readingMenuOpen_ = nullptr;
-    InvalidateRect(readingButtons_[0], nullptr, FALSE);
+    InvalidateRect(readingButtons_.width, nullptr, FALSE);
     updateReadingUi();
 }
 
@@ -675,7 +699,7 @@ void App::paintReadingPanel(HDC dc, RECT rect) {
         split(gutter);
     }
     if (readingGroupStart_ && (reading() || readingHint_)) split(gutter + readingGroupStart_);
-    if (reading()) split(gutter + readingGroupStart_ + 66);
+    if (reading()) split(gutter + readingGroupStart_ + exitSeparator);
 }
 
 void App::invalidateReadingOverlay() {
@@ -683,7 +707,7 @@ void App::invalidateReadingOverlay() {
         readingPaintQueued_ = PostMessageW(window, readingPaintReady, 0, 0) != FALSE;
 }
 
-void App::presentReadingOverlay(HWND overlay, BYTE alpha, HDC print) {
+void App::presentReadingOverlay(HWND overlay, BYTE alpha, HDC print, FILE* snapshot) {
     if (!overlay || !alpha) return;
     RECT rect{};
     GetClientRect(overlay, &rect);
@@ -757,8 +781,10 @@ void App::presentReadingOverlay(HWND overlay, BYTE alpha, HDC print) {
     POINT source{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
     if (print) BitBlt(print, 0, 0, size.cx, size.cy, dc, 0, 0, SRCCOPY);
-    else if (UpdateLayeredWindow(overlay, nullptr, nullptr, &size, dc, &source, 0, &blend, ULW_ALPHA) &&
-        !IsWindowVisible(overlay)) ShowWindow(overlay, SW_SHOWNOACTIVATE);
+    else if (UpdateLayeredWindow(overlay, nullptr, nullptr, &size, dc, &source, 0, &blend, ULW_ALPHA)) {
+        if (snapshot) fwrite(bits, size.cx * 4, size.cy, snapshot);
+        if (!IsWindowVisible(overlay)) ShowWindow(overlay, SW_SHOWNOACTIVATE);
+    }
     SelectObject(dc, previous);
     DeleteObject(dib);
     DeleteDC(dc);
@@ -773,7 +799,7 @@ LRESULT CALLBACK App::readingPopupProc(HWND hwnd, UINT message, WPARAM wp, LPARA
     case WM_COMMAND: case WM_MOUSEWHEEL: case WM_CONTEXTMENU:
         return SendMessageW(self->window, message, wp, lp);
     case WM_MOUSEMOVE:
-        if (movable && self->readingToolGrab_) self->moveReadingTools(hwnd);
+        if (movable && self->readingToolGrab_) self->moveReadingTools(hwnd, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (!tooltip) {
             TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tracking);
@@ -824,6 +850,7 @@ LRESULT CALLBACK App::readingPopupProc(HWND hwnd, UINT message, WPARAM wp, LPARA
         break;
     case WM_LBUTTONUP:
         if (movable && self->readingToolGrab_) {
+            self->moveReadingTools(hwnd, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
             self->finishReadingDrag(true);
             self->updateReadingUi();
             return 0;

@@ -1,12 +1,14 @@
 #include "localization.h"
 #include "thumbnail_strip.h"
 #include "file_interaction.h"
+#include "image_format.h"
 #include "chrome_glyph.h"
 #include "chrome_theme.h"
 #include "ui_font.h"
 
 #include <shellapi.h>
 #include <windowsx.h>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -26,6 +28,15 @@ struct BackgroundPriority {
     bool active = SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN) != FALSE;
     ~BackgroundPriority() { if (active) SetThreadPriority(thread, THREAD_MODE_BACKGROUND_END); }
 };
+
+bool canLoadSecondThumbnail(const DecodeRequest& image) {
+    if (image.archive || !sameImageExtension(L".jpg", image.path.extension().native())) return false;
+    DWORD_PTR process{}, system{};
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    return GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && std::popcount(process) > 4 &&
+           GlobalMemoryStatusEx(&memory) && memory.dwMemoryLoad < 85 &&
+           memory.ullAvailPhys >= 512ull << 20 && memory.ullAvailPageFile >= 512ull << 20;
+}
 
 void fill(HDC dc, const RECT& r, COLORREF color) {
     const HBRUSH brush = CreateSolidBrush(color);
@@ -52,8 +63,9 @@ ThumbnailStrip::Entry::~Entry() {
 }
 
 ThumbnailStrip::~ThumbnailStrip() {
+    cancel();
     refreshWorker_.reset();
-    worker_.reset();
+    for (auto& slot : slots_) slot.worker.reset();
     if (IsWindow(window_)) DestroyWindow(window_);
     if (font_) DeleteObject(font_);
 }
@@ -201,7 +213,7 @@ void ThumbnailStrip::reset() {
 }
 
 void ThumbnailStrip::invalidate(size_t index) {
-    if (pending_ == index) cancel();
+    for (auto& slot : slots_) if (slot.pending == index) slot.cancel();
     entries_.remove_if([index](const Entry& entry) { return entry.index == index; });
 }
 
@@ -237,7 +249,8 @@ void ThumbnailStrip::arrange(bool revealSelected) {
     }
     scroll_ = std::clamp(scroll_, 0.0, scrollLimit(viewport_));
     const auto [first, end] = visibleRange(viewport_, scroll_);
-    if (pending_ && (*pending_ + 1 < first || *pending_ > end)) cancel();
+    for (auto& slot : slots_)
+        if (slot.pending && (*slot.pending + 1 < first || *slot.pending > end)) slot.cancel();
     InvalidateRect(window_, nullptr, FALSE);
     requestNext();
 }
@@ -282,7 +295,7 @@ bool ThumbnailStrip::wheelAt(POINT screen, int delta) {
 }
 
 void ThumbnailStrip::cancel() {
-    if (std::exchange(pending_, std::nullopt)) worker_->cancel();
+    for (auto& slot : slots_) slot.cancel();
 }
 
 void ThumbnailStrip::cancelRefresh() {
@@ -372,31 +385,55 @@ ThumbnailStrip::Result ThumbnailStrip::loadThumbnail(const Request& request, con
 }
 
 void ThumbnailStrip::requestNext() {
-    if (!opacity_ || !ready_ || resizePaused_ || pending_ || viewport_ <= 0) return;
+    if (!opacity_ || !ready_ || resizePaused_ || viewport_ <= 0) return;
     const auto [first, end] = visibleRange(viewport_, scroll_);
+    const auto scheduled = [&](size_t index) {
+        return find(index) || std::ranges::any_of(slots_, [index](const Slot& s) { return s.pending == index; });
+    };
     size_t next = first;
-    while (next < end && find(next)) ++next;
-    if (next == end && (next >= count_() || find(next))) {
-        if (!first || find(first - 1)) return;
-        next = first - 1;
+    for (auto& slot : slots_) {
+        if (slot.pending) continue;
+        while (next < end && scheduled(next)) ++next;
+        const bool second = &slot != &slots_.front();
+        // Only overlap visible JPEGs. Keep speculative neighbours and archive
+        // reads serial, even when a worker finishes out of order.
+        if (next == end) {
+            if (second || slots_.back().pending) return;
+            if (next >= count_() || scheduled(next)) {
+                if (!first || scheduled(first - 1)) return;
+                next = first - 1;
+            }
+        }
+        auto request = thumbnailRequest(next);
+        if (second && !canLoadSecondThumbnail(request.image)) return;
+        if (!slot.worker) try {
+            slot.worker = std::make_unique<Worker>(window_, thumbnailReady, [](const Request& request, const auto& latest) {
+                const BackgroundPriority priority;
+                return loadThumbnail(request, latest);
+            });
+        } catch (const std::exception&) {
+            return;
+        }
+        slot.pending = next;
+        slot.worker->submit(std::move(request));
+        if (next < first || next >= end) return;
     }
-    if (!worker_) worker_ = std::make_unique<Worker>(window_, thumbnailReady, [](const Request& request, const auto& latest) {
-        const BackgroundPriority priority;
-        return loadThumbnail(request, latest);
-    });
-    pending_ = next;
-    worker_->submit(thumbnailRequest(next));
 }
 
 void ThumbnailStrip::consume() {
-    if (!worker_) return;
-    auto result = worker_->take();
-    if (!result) return;
-    pending_.reset();
-    if (visible_) {
-        if (!find(result->first.index))
+    bool changed{};
+    for (auto& slot : slots_) {
+        if (!slot.pending) continue;
+        auto result = slot.worker->take();
+        if (!result) continue;
+        slot.pending.reset();
+        if (visible_ && !find(result->first.index)) {
             remember(result->first.index, result->second.pixels, result->second.revision);
-        InvalidateRect(window_, nullptr, FALSE);
+            changed = true;
+        }
+    }
+    if (visible_) {
+        if (changed) InvalidateRect(window_, nullptr, FALSE);
         requestNext();
     }
 }

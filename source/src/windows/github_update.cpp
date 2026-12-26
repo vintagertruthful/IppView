@@ -415,4 +415,9 @@ bool verifyUpdateFile(const std::filesystem::path& path, std::wstring_view sha25
     return file && verify(file.get(), sha256, bytes, std::atomic_bool{false});
 }
 
+bool verifyAndRewindUpdateFile(HANDLE file, const ReleaseUpdate& release) {
+    return verify(file, release.sha256, release.bytes, std::atomic_bool{false}) &&
+           SetFilePointerEx(file, {}, nullptr, FILE_BEGIN);
+}
+
 } // namespace ippview

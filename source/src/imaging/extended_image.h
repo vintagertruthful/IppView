@@ -40,6 +40,7 @@ bool readRawEmbeddedPreview(const DecodeRequest& request, const std::atomic<std:
 
 #ifdef IPPVIEW_JXL
 bool readJxlPreview(const DecodeRequest& request, const std::atomic<std::uint64_t>& latest, DecodeResult& result);
+PixelBuffer readJxlPicture(const DecodeRequest& request, const std::atomic<std::uint64_t>& latest, PixelAlpha alpha);
 #endif
 
 } // namespace ippview

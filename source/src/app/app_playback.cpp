@@ -89,6 +89,7 @@ void App::requestAnimationFrame(std::optional<unsigned> target) {
     AnimationRequest request{current_, image_.fileBytes, image_.modified, image_.preview.width,
                         image_.preview.height, image_.animation, animationSession_, 0, target,
                         prefs_.autoExif, prefs_.embeddedIcc, renderer_->needsLinearPixels(), image_.archiveData};
+    request.jxlTimeline = image_.jxlTimeline;
 #ifdef IPPVIEW_IPPSTILL_SEQUENCE
     request.ippStillSequence = image_.backend == ippStillSequenceBackend;
 #endif

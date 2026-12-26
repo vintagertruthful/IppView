@@ -258,12 +258,12 @@ public:
                ReadFile(file_, row, bytes, &count, nullptr) && count == bytes;
     }
 
-    void moveToDisk(const DiskCacheOptions& options, auto&& current) {
+    bool moveToDisk(const DiskCacheOptions& options, auto&& current) {
         // Only the cache worker changes the backing after publication. Region readers
         // can keep using the immutable RAM rows until a complete disk file is ready.
         {
             const std::scoped_lock lock(backing_);
-            if (!memory_ || moving_) return;
+            if (!memory_ || moving_) return file_ != INVALID_HANDLE_VALUE;
             moving_ = true;
         }
         auto target = disk(width_, height_, options);
@@ -287,7 +287,9 @@ public:
         if (retired) {
             retired.reset();
             releaseReservation();
+            return true;
         }
+        return false;
     }
 
 private:
@@ -386,6 +388,31 @@ bool applyColor(IWICImagingFactory* factory, ComPtr<IWICBitmapSource>& source, I
 }
 
 namespace {
+
+ComPtr<IWICColorContext> memoryProfile(IWICImagingFactory* factory, std::span<const std::uint8_t> icc) {
+    if (icc.empty() || icc.size() > 4 * MiB) return {};
+    ComPtr<IWICColorContext> profile;
+    if (FAILED(factory->CreateColorContext(&profile)) ||
+        FAILED(profile->InitializeFromMemory(icc.data(), static_cast<UINT>(icc.size())))) return {};
+    return profile;
+}
+
+// For ordinary bitmap sources an unusable ICC profile permits format-only
+// conversion. Strict stream and band decoders call applyColor directly.
+bool convertBgra(IWICImagingFactory* factory, ComPtr<IWICBitmapSource>& source,
+                 IWICColorContext* profile, PixelAlpha alpha, bool* colorManaged = nullptr) {
+    const auto& format = alpha == PixelAlpha::Straight ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat32bppPBGRA;
+    const bool managed = profile && applyColor(factory, source, profile, format);
+    if (colorManaged) *colorManaged = managed;
+    if (managed) return true;
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(source.Get(), format, WICBitmapDitherTypeNone,
+                                     nullptr, 0, WICBitmapPaletteTypeCustom))) return false;
+    source = converter;
+    return true;
+}
 
 bool sameSourceRevision(const std::filesystem::path& path, std::uintmax_t fileBytes,
                         std::filesystem::file_time_type modified) {
@@ -626,9 +653,9 @@ FILE* openArchiveReader(const ArchiveTempImage& temp) {
     return raw;
 }
 
-enum class JpegWork { Bounded, Thumbnail, Display, FullSize };
+enum class StreamWork { Bounded, Thumbnail, Display, FullSize };
 
-WinHandle jpegCoefficientFile(std::uint64_t bytes) noexcept try {
+WinHandle decodeScratchFile(std::uint64_t bytes, RegionDecoder decoder) noexcept try {
     const auto directory = std::filesystem::temp_directory_path();
     ULARGE_INTEGER space{};
     GUID id{};
@@ -637,7 +664,8 @@ WinHandle jpegCoefficientFile(std::uint64_t bytes) noexcept try {
         !GetDiskFreeSpaceExW(directory.c_str(), &space, nullptr, nullptr) ||
         space.QuadPart <= 64 * MiB || bytes > (space.QuadPart - 64 * MiB) / 4 ||
         FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, static_cast<int>(std::size(name)))) return {};
-    const auto path = directory / (std::wstring(L"IppView-JPEG-") + name + L".tmp");
+    const auto prefix = decoder == RegionDecoder::Png ? L"IppView-Adam7-" : L"IppView-JPEG-";
+    const auto path = directory / (std::wstring(prefix) + name + L".tmp");
     return takeHandle(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                       FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_TEMPORARY, nullptr));
 } catch (...) {
@@ -651,7 +679,7 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
                         bool jpegQuarterPreview = false, DecodeTiming* timing = nullptr, bool jpegQuickOnly = false,
                         PngStreamOptions png = {}, std::span<const std::uint8_t> bytes = {},
                         const ArchiveTempImage* temp = nullptr, const IppViewJpegSource* growing = nullptr,
-                        StreamFile* gainReader = nullptr, JpegWork jpegWork = JpegWork::Bounded,
+                        StreamFile* gainReader = nullptr, StreamWork work = StreamWork::Bounded,
                         bool* progressive = nullptr) {
     PixelBuffer pixels;
     struct ReadContext {
@@ -665,13 +693,15 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
         std::shared_ptr<LinearPixels> linear;
         std::vector<unsigned> columns, rows;
         const IppViewStreamRegion* region{};
-        std::unique_lock<std::timed_mutex> largeJpeg;
-        WinHandle coefficients;
+        std::unique_lock<std::timed_mutex> largeDecode;
+        WinHandle scratch;
+        RegionDecoder decoder{};
 #ifdef IPPVIEW_LCMS
         std::unique_ptr<void, decltype(&cmsDeleteTransform)> cmyk{nullptr, cmsDeleteTransform};
         std::vector<std::uint8_t> cmykRgb;
 #endif
     } read{latest, generation, pixels, cache, png.displayLimits, nullptr, {}, {}, {}, {}, region};
+    read.decoder = decoder;
     IppViewStreamImage stream{};
     IppViewJpegTiming jpegTiming{};
     IppViewPngTiming pngTiming{};
@@ -788,21 +818,26 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
     };
     stream.jpeg_quarter_preview = jpegQuarterPreview;
     stream.jpeg_quick_only = jpegQuickOnly;
-    // Keep ownership outside libjpeg's longjmp boundary. Close the file before releasing the lock.
-    if (jpegWork != JpegWork::Bounded && decoder == RegionDecoder::Jpeg) {
-        stream.jpeg_thumbnail = jpegWork == JpegWork::Thumbnail;
-        if (jpegWork == JpegWork::FullSize) stream.jpeg_full_limit = static_cast<unsigned>(fullPictureByteLimit);
-        stream.jpeg_lock_large = [](void* context) -> int {
+    // Keep ownership outside both codecs' longjmp boundaries. A speculative
+    // PNG thumbnail must never create a full-image scratch file.
+    const bool allowJpeg = decoder == RegionDecoder::Jpeg && work != StreamWork::Bounded;
+    const bool allowPng = decoder == RegionDecoder::Png && (region || rowsOnly || work == StreamWork::Display);
+    if (allowJpeg) {
+        stream.jpeg_thumbnail = work == StreamWork::Thumbnail;
+        if (work == StreamWork::FullSize) stream.jpeg_full_limit = static_cast<unsigned>(fullPictureByteLimit);
+    }
+    if (allowJpeg || allowPng) {
+        stream.lock_large = [](void* context) -> int {
             auto& state = *static_cast<ReadContext*>(context);
-            state.largeJpeg = lockLargeDecode([&] {
+            state.largeDecode = lockLargeDecode([&] {
                 return state.latest.load(std::memory_order_relaxed) != state.expected;
             });
-            return state.largeJpeg.owns_lock();
+            return state.largeDecode.owns_lock();
         };
-        stream.jpeg_open_store = [](void* context, std::uint64_t bytes) -> void* {
+        stream.open_scratch = [](void* context, std::uint64_t bytes) -> void* {
             auto& state = *static_cast<ReadContext*>(context);
-            state.coefficients = jpegCoefficientFile(bytes);
-            return state.coefficients.get();
+            state.scratch = decodeScratchFile(bytes, state.decoder);
+            return state.scratch.get();
         };
     }
     if (timing && decoder == RegionDecoder::Jpeg) stream.jpeg_timing = &jpegTiming;
@@ -1184,14 +1219,14 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
     const bool needsRows = previewWidth < width || previewHeight < height;
     std::pair pngDisplayLimits{request.maxWidth, request.maxHeight};
     std::shared_ptr<PngRowCache> cache;
-    if (decoder == RegionDecoder::Png && needsRows && !request.diskCache &&
+    if (decoder == RegionDecoder::Png && needsRows && !request.thumbnail && !request.diskCache &&
         static_cast<std::uint64_t>(width) * height * 4 > 96 * MiB) {
         // Keep a sharper full-image fallback for zooms outside the native-resolution crop.
         std::tie(previewWidth, previewHeight) = previewSize(width, height, std::max(previewWidth, 2304u),
                                                            std::max(previewHeight, 2304u));
         pngDisplayLimits = {std::max(pngDisplayLimits.first, 2304u), std::max(pngDisplayLimits.second, 2304u)};
     }
-    if (decoder == RegionDecoder::Png && needsRows && request.cachePngRows && bytes.empty()) {
+    if (decoder == RegionDecoder::Png && needsRows && !request.thumbnail && request.cachePngRows && bytes.empty()) {
         const auto fullBytes = static_cast<std::uint64_t>(width) * height * 4;
         if (fullBytes <= pngRowCacheBudget)
             cache = PngRowCache::memory(width, height, {0, 0, width, height}, !request.diskCache && fullBytes > 8 * MiB);
@@ -1250,8 +1285,8 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
                               decoder == RegionDecoder::Png && request.advancedColor,
                               profile != nullptr},
                              bytes, image.archiveTemp.get(), nullptr, wantGain ? &gainReader : nullptr,
-                             request.thumbnail ? JpegWork::Thumbnail :
-                             request.speculative ? JpegWork::Bounded : JpegWork::Display, &progressive);
+                             request.thumbnail ? StreamWork::Thumbnail :
+                             request.speculative ? StreamWork::Bounded : StreamWork::Display, &progressive);
     if (result.pixels.bgra.empty()) return false;
     const auto transformStart = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!result.quarterJpegPreview) quickFit = {};
@@ -1269,6 +1304,7 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
     image.preview = std::move(result.pixels);
     image.alpha = result.alpha;
     image.quarterJpegPreview = result.quarterJpegPreview;
+    image.progressiveJpeg = decoder == RegionDecoder::Jpeg && progressive;
     image.colorManaged = result.mappedColor || profile != nullptr;
     image.decodedColor = result.mappedColor;
     image.toneMapped = result.toneMapped ||
@@ -1341,7 +1377,7 @@ RegionResult readStreamRegion(const RegionRequest& request, const std::atomic<st
                              false, capture.get(), false, nullptr, false,
                              {.allowUnmanaged = true, .mapColor = request.embeddedIcc, .captureLinear = native,
                               .mapJpegCmyk = request.mapJpegCmyk}, bytes, request.archiveTemp.get(),
-                             nullptr, wantGain ? &gainReader : nullptr, JpegWork::Display);
+                             nullptr, wantGain ? &gainReader : nullptr, StreamWork::Display);
     if (wantGain) {
         result.pixels.linear = jpegGainPlane(std::move(gainReader), bytes, request.fileBytes,
             latest, request.generation, result.pixels, region, profile.Get(), true);
@@ -1380,15 +1416,14 @@ std::shared_ptr<PngRowCache> buildPngDiskCache(const PngCacheRequest& request, c
         bool active;
         ~Background() { if (active) SetThreadPriority(thread, THREAD_MODE_BACKGROUND_END); }
     } background{thread, SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN) != FALSE};
-    if (request.source && request.source->fullImage()) {
-        request.source->moveToDisk(request.diskOptions, current);
-        return {};
-    }
-
     const auto original = [&] {
         return sameSourceRevision(request.path, request.fileBytes, request.modified);
     };
     if (!original()) return {};
+    if (request.source && request.source->fullImage()) {
+        if (request.source->moveToDisk(request.diskOptions, current) && current() && original()) return request.source;
+        return {};
+    }
     auto cache = PngRowCache::disk(request.width, request.height, request.diskOptions);
     if (!cache) return {};
     const auto result = readStream(request.path, latest, request.generation, RegionDecoder::Png,
@@ -1424,14 +1459,9 @@ bool copyExternalSource(IWICImagingFactory* factory, ComPtr<IWICBitmapSource> so
     if (!w || !h || w > displayWidth || h > displayHeight ||
         static_cast<std::uint64_t>(w) * h * 4 > byteLimit) return false;
     const unsigned sw = transposed ? h : w, sh = transposed ? w : h;
-    const bool managed = request.embeddedIcc && profile && applyColor(factory, source, profile);
-    if (!managed) {
-        ComPtr<IWICFormatConverter> converter;
-        if (FAILED(factory->CreateFormatConverter(&converter)) ||
-            FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA,
-                                         WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) return false;
-        source = converter;
-    }
+    bool managed{};
+    if (!convertBgra(factory, source, request.embeddedIcc ? profile : nullptr,
+                     PixelAlpha::Premultiplied, &managed)) return false;
     if (sw != width || sh != height) {
         ComPtr<IWICBitmapScaler> scaler;
         if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
@@ -1468,10 +1498,7 @@ bool copyExternalPixels(const ExternalPixels& pixels, const DecodeRequest& reque
     ComPtr<IWICBitmap> bitmap;
     if (!factory || FAILED(factory->CreateBitmapFromMemory(pixels.width, pixels.height, pixels.format, pixels.stride,
                     static_cast<UINT>(bytes), const_cast<BYTE*>(pixels.data), &bitmap))) return false;
-    ComPtr<IWICColorContext> profile;
-    if (!pixels.icc.empty() && pixels.icc.size() <= 4 * 1024 * 1024 &&
-        SUCCEEDED(factory->CreateColorContext(&profile)) &&
-        FAILED(profile->InitializeFromMemory(pixels.icc.data(), static_cast<UINT>(pixels.icc.size())))) profile.Reset();
+    const auto profile = memoryProfile(factory.Get(), pixels.icc);
     if (full) {
         image.preview = copyFullPicture(factory.Get(), bitmap, request.embeddedIcc ? profile.Get() : nullptr, *full);
         return !image.preview.bgra.empty();
@@ -1540,14 +1567,8 @@ bool readAnimationPixels(IWICImagingFactory* factory, IWICBitmapFrameDecode* fra
     ComPtr<IWICBitmapSource> source = frame;
     const auto profile = embeddedProfile(factory, frame);
     hasEmbeddedIcc = profile != nullptr;
-    colorManaged = embeddedIcc && profile && applyColor(factory, source, profile.Get());
-    if (!colorManaged) {
-        ComPtr<IWICFormatConverter> converter;
-        if (FAILED(factory->CreateFormatConverter(&converter)) ||
-            FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-                                        nullptr, 0, WICBitmapPaletteTypeCustom))) return false;
-        source = converter;
-    }
+    if (!convertBgra(factory, source, embeddedIcc ? profile.Get() : nullptr,
+                     PixelAlpha::Premultiplied, &colorManaged)) return false;
     UINT sourceWidth{}, sourceHeight{};
     if (FAILED(source->GetSize(&sourceWidth, &sourceHeight))) return false;
     if (width != sourceWidth || height != sourceHeight) {
@@ -2042,14 +2063,6 @@ private:
     unsigned stripStart_{}, stripRows_{}, stripCapacity_{};
 };
 
-ComPtr<IWICColorContext> ippStillProfile(IWICImagingFactory* factory, std::span<const std::uint8_t> icc) {
-    ComPtr<IWICColorContext> profile;
-    if (!icc.empty() && icc.size() <= 4 * 1024 * 1024 &&
-        SUCCEEDED(factory->CreateColorContext(&profile)) &&
-        FAILED(profile->InitializeFromMemory(icc.data(), static_cast<UINT>(icc.size())))) profile.Reset();
-    return profile;
-}
-
 // Each worker uses the full display geometry, ICC transform and Fant filter, so
 // a band boundary never resets the sampling phase or clips the filter footprint.
 // WIC pulls individual scanlines directly from the shared immutable native planes.
@@ -2079,7 +2092,7 @@ bool copyIppStillColorBands(const heif_view::BgraSource& source, const DecodeReq
         if (stop()) return false;
         const auto factory = externalFactory();
         if (!factory) return false;
-        const auto profile = ippStillProfile(factory.Get(), source.icc());
+        const auto profile = memoryProfile(factory.Get(), source.icc());
         ComPtr<IWICBitmapSource> bitmap = Microsoft::WRL::Make<IppStillBitmapSource>(
             source, area, stop, timing ? &times[band] : nullptr, false);
         if (!profile || !bitmap || !applyColor(factory.Get(), bitmap, profile.Get())) return false;
@@ -2132,7 +2145,7 @@ bool copyIppStillDisplay(ComPtr<IWICBitmapSource> bitmap, std::span<const std::u
                          const heif_view::BgraSource* preview = nullptr, DecodeTiming* timing = nullptr) {
     auto factory = externalFactory();
     if (!factory || !bitmap) return false;
-    const auto profile = ippStillProfile(factory.Get(), icc);
+    const auto profile = memoryProfile(factory.Get(), icc);
     const bool copied = preview && request.embeddedIcc && profile &&
         copyIppStillColorBands(*preview, request, cancelled, image, timing);
     if (!copied && (cancelled() || !copyExternalSource(factory.Get(), bitmap, profile.Get(), 1, request, image,
@@ -2435,14 +2448,7 @@ HRESULT readWicFrame(IWICImagingFactory* factory, REFGUID container, const std::
 
 PixelBuffer copyFullPicture(IWICImagingFactory* factory, ComPtr<IWICBitmapSource> source,
                             IWICColorContext* profile, PixelAlpha alpha) {
-    const auto& format = alpha == PixelAlpha::Straight ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat32bppPBGRA;
-    if (!profile || !applyColor(factory, source, profile, format)) {
-        ComPtr<IWICFormatConverter> converter;
-        if (FAILED(factory->CreateFormatConverter(&converter)) ||
-            FAILED(converter->Initialize(source.Get(), format, WICBitmapDitherTypeNone,
-                                        nullptr, 0, WICBitmapPaletteTypeCustom))) return {};
-        source = converter;
-    }
+    if (!convertBgra(factory, source, profile, alpha)) return {};
     PixelBuffer pixels;
     if (!readPixels(source.Get(), pixels, fullPictureByteLimit)) return {};
     pixels.alpha = alpha;
@@ -2476,6 +2482,10 @@ PixelBuffer readFullPicturePixels(const DecodeRequest& request, const std::atomi
     const auto stillExtension = hasHeifStillExtension(extension);
     const auto detected = !temp && !request.ippStillSingleFrame && !stillExtension ?
         detectImageExtension(request.path, bytesIn) : std::wstring_view{};
+#ifdef IPPVIEW_JXL
+    if (!request.archive && !request.page && detected == L".jxl")
+        return readJxlPicture(request, latest, alpha);
+#endif
     if (!temp && (request.ippStillSingleFrame || stillExtension ||
 #ifdef IPPVIEW_IPPSTILL_AV1
                   detected == L".avif" ||
@@ -2512,7 +2522,7 @@ PixelBuffer readFullPicturePixels(const DecodeRequest& request, const std::atomi
                     return {view->width, view->height, std::move(view->bgra), {}, alpha};
                 const auto factory = externalFactory();
                 if (!factory) return {};
-                const auto profile = needsProfile ? ippStillProfile(factory.Get(), view->icc) : nullptr;
+                const auto profile = needsProfile ? memoryProfile(factory.Get(), view->icc) : nullptr;
                 auto bitmap = Microsoft::WRL::Make<IppStillBitmapSource>(*view, cancelled);
                 if (!bitmap) return {};
                 auto pixels = copyFullPicture(factory.Get(), bitmap, profile.Get(), alpha);
@@ -2563,7 +2573,7 @@ PixelBuffer readFullPicturePixels(const DecodeRequest& request, const std::atomi
         auto full = readStream(request.path, latest, request.generation, RegionDecoder::Jpeg, profile != nullptr,
                                {width, height}, nullptr, nullptr, false, nullptr, false, nullptr, false,
                                {.mapJpegCmyk = profile != nullptr}, bytesIn, temp.get(), nullptr, nullptr,
-                               JpegWork::FullSize, &progressive);
+                               StreamWork::FullSize, &progressive);
         if (progressive) {
             if (full.pixels.width != width || full.pixels.height != height ||
                 !transformStreamPixels(factory.Get(), profile.Get(), orient, full, fullPictureByteLimit)) return {};
@@ -3194,16 +3204,8 @@ DecodeResult decode(const DecodeRequest& request, const std::atomic<std::uint64_
         source = scaler;
     }
     if (!applyOrientation(factory.Get(), source, orient)) return fail(L"无法应用图片方向。");
-    if (request.embeddedIcc && profile) {
-        image.colorManaged = applyColor(factory.Get(), source, profile.Get());
-    }
-    if (!image.colorManaged) {
-        ComPtr<IWICFormatConverter> converter;
-        if (FAILED(factory->CreateFormatConverter(&converter)) ||
-            FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-                                        nullptr, 0, WICBitmapPaletteTypeCustom))) return fail(L"无法转换图片像素。");
-        source = converter;
-    }
+    if (!convertBgra(factory.Get(), source, request.embeddedIcc ? profile.Get() : nullptr,
+                     PixelAlpha::Premultiplied, &image.colorManaged)) return fail(L"无法转换图片像素。");
     if (cancelled()) return finish();
     if (!readPixels(source.Get(), image.preview)) {
         image.preview = {};

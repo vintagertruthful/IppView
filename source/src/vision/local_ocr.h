@@ -1,10 +1,28 @@
 #pragma once
 #include "vision.h"
-#include "ocr_component_api.h"
 
 namespace ippview {
-inline constexpr std::string_view ippOcrHash = "487bb2b0da055491a2fd3b908577138d2e5d91d940d51aa59407ac2b837546c8";
-inline constexpr std::string_view localOcrHash = "9d7b1b9a5434ec264c993f05e8a152258488433301b85b5b5cee79d35a40b872";
-std::vector<char> verifiedOcrPackage(const std::filesystem::path& path);
-int runLocalOcr(const VisionRequest& request, const PixelBuffer& input, void* context, OcrEmit emit, OcrCancel cancel);
-}
+
+enum class OcrStatus { Success, Invalid, Cancelled, Unavailable, Untrusted, RequiresUpgrade, LanguageMissing };
+
+// The request and its cancellation counter outlive this synchronous call.
+// Positions returned by the worker are in oriented input pixels.
+struct OcrTask {
+    const VisionRequest& request;
+    const std::atomic<std::uint64_t>& latest;
+
+    bool stopped() const { return latest.load(std::memory_order_relaxed) != request.generation; }
+    OcrStatus run(const PixelBuffer& input, std::vector<VisionItem>& items) const;
+    OcrStatus readResult(std::span<const std::uint8_t> buffer, unsigned width, unsigned height,
+                         std::vector<VisionItem>& items) const;
+};
+
+enum class OcrVersion { Invalid, V010, V020, V021 };
+// Size is a hint for the setup UI only. Installation always verifies the whole ZIP.
+OcrVersion ocrPackageHint(const std::filesystem::path& path);
+struct VerifiedOcrZip {
+    std::vector<char> bytes;
+    OcrVersion version{};
+};
+VerifiedOcrZip verifiedOcrPackage(const std::filesystem::path& path);
+} // namespace ippview

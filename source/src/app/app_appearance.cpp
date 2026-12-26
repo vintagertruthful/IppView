@@ -289,7 +289,6 @@ bool App::applySettings() {
         previous.pinThumbnails != prefs_.pinThumbnails) {
         hideOverlayToolbar();
         layout();
-        if (settings_ && previous.showThumbnails != prefs_.showThumbnails) settings_->refreshValues();
     }
     if (previous.showZoom != prefs_.showZoom || previous.showZoomSlider != prefs_.showZoomSlider) {
         RECT bounds{};
@@ -306,12 +305,8 @@ bool App::applySettings() {
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         Button_SetCheck(captionPin_, prefs_.pinned ? BST_CHECKED : BST_UNCHECKED);
         InvalidateRect(captionPin_, nullptr, FALSE);
-        if (settings_) settings_->refreshValues();
     }
-    if (cornersChanged || previous.theme != prefs_.theme || previous.canvasColor != prefs_.canvasColor) {
-        updateTheme();
-        if (settings_) settings_->refreshValues();
-    }
+    if (cornersChanged || previous.theme != prefs_.theme || previous.canvasColor != prefs_.canvasColor) updateTheme();
     if (previous.shortcuts != prefs_.shortcuts || previous.language != prefs_.language) updateShortcutLabels();
     if (previous.displayIcc != prefs_.displayIcc) updateDisplayProfile(true);
     if (previous.imageShadow != prefs_.imageShadow || previous.checker != prefs_.checker ||
@@ -321,7 +316,6 @@ bool App::applySettings() {
     if (previous.readingWidth != prefs_.readingWidth || previous.readingPercent != prefs_.readingPercent ||
         previous.readingPixels != prefs_.readingPixels || previous.readingWindowPercent != prefs_.readingWindowPercent) {
         if (reading() && !readingLocked_) setReadingWidth(prefs_.readingWidth);
-        if (settings_) settings_->refreshValues();
     }
     if (previous.longImageDetection != prefs_.longImageDetection) {
         dismissReadingHint();
@@ -355,7 +349,6 @@ bool App::applySettings() {
                                      previous.diskCacheCapacityMiB != prefs_.diskCacheCapacityMiB;
     const bool rawChanged = previous.rawFull != prefs_.rawFull;
     const bool reloadRaw = rawChanged && isRawPath(current_);
-    if (rawChanged && settings_) settings_->refreshValues();
     if (exifChanged || embeddedChanged || cacheChanged || diskSettingsChanged || rawChanged) {
         image_.pngViewportRows.reset();
         previewCache_.clearEntries();
@@ -381,10 +374,8 @@ bool App::applySettings() {
         if (diskSettingsChanged) submitDiskWrite({configuredDiskCache()});
     }
     if ((diskSettingsChanged && prefs_.cache == CacheMode::Disk) || (cacheChanged && prefs_.cache == CacheMode::Disabled)) {
-        if (pngCache_) pngCache_->cancel();
+        cancelPngCache();
         image_.pngRows.reset();
-        pngCacheStarted_ = false;
-        pngDiskDetailMisses_ = 0;
         if (!loading_ && pendingDetail_) { cancelDetailRequest(); scheduleDetail(); }
     }
     if ((exifChanged || embeddedChanged || reloadRaw || reloadWithoutCache || restoreMemoryCache) && !current_.empty()) {
@@ -401,7 +392,6 @@ bool App::applySettings() {
         previous.navigatorDesktop != prefs_.navigatorDesktop || previous.navigatorDockY != prefs_.navigatorDockY) {
         syncNavigator();
         invalidateCanvas();
-        if (settings_ && previous.navigator != prefs_.navigator) settings_->refreshValues();
     }
     if (cacheChanged || rawChanged || previous.loop != prefs_.loop) schedulePreload();
     const bool livePhotoChanged = previous.livePhotoPlayback != prefs_.livePhotoPlayback;
@@ -436,12 +426,14 @@ bool App::applySettings() {
         loadReadingProgress(false, false);
         if (prefs_.rememberReading && saved) scheduleProgress();
     }
+    // Both the settings dialog and viewer commands publish the final values and save result here.
+    if (settings_) settings_->refreshValues(saved);
     return saved;
 }
 
 void App::openSettings(bool showUpdates) {
     if (!settings_) {
-        settings_ = std::make_unique<SettingsWindow>(prefs_, configPath_, [this] { return applySettings(); });
+        settings_ = std::make_unique<SettingsWindow>(prefs_, configPath_, [this] { applySettings(); });
         settings_->update(darkMode_, highContrast_);
         settings_->setUpdateHandler([this](UpdateAction action, HWND owner) { updateAction(action, owner); });
         settings_->setUpdateView(updates_.view());

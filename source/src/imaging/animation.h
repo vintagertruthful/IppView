@@ -27,6 +27,7 @@ struct AnimationRequest {
     std::shared_ptr<const ArchiveData> archiveData;
     bool captureNativeDigest{};
     bool ippStillSequence{};
+    std::shared_ptr<const JxlTimeline> jxlTimeline;
 };
 
 struct AnimationSample {
@@ -70,7 +71,9 @@ std::unique_ptr<AnimationDecoder> openWebpAnimation(const std::filesystem::path&
                                                     bool autoExif = true, bool embeddedIcc = true,
                                                     std::shared_ptr<const ArchiveData> archiveData = {});
 #ifdef IPPVIEW_JXL
-std::unique_ptr<AnimationDecoder> openJxlAnimation(const AnimationRequest& request);
+unsigned jxlTimelineScans();
+std::unique_ptr<AnimationDecoder> openJxlAnimation(const AnimationRequest& request,
+                                                   const std::function<bool()>& cancelled);
 #endif
 #ifdef IPPVIEW_IPPSTILL_SEQUENCE
 std::unique_ptr<AnimationDecoder> openIppStillMotion(const std::filesystem::path& path,

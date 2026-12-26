@@ -154,9 +154,7 @@ UpdateError UpdateSession::execute(UpdateAction action, HWND owner) {
         return downloadPackage(release_, package_, cancel_, progress_);
     if (action != UpdateAction::Apply || package_.empty()) return UpdateError::Invalid;
     if (!view_.portable) return launchInstaller(owner, package_, release_);
-    if (!verifyUpdateFile(package_, release_.sha256, release_.bytes)) return UpdateError::Integrity;
-    return startPortableUpdate(package_, release_.sha256, release_.bytes, release_.version)
-        ? UpdateError::None : UpdateError::Busy;
+    return startPortableUpdate(package_, release_);
 }
 
 // The smoke harness has no network, package path, executable, or apply action.
@@ -169,7 +167,7 @@ UpdateError UpdateSession::simulate(UpdateAction action) {
     }
     if (fixture_ != SmokeUpdate::Available) return UpdateError::Timeout;
     if (action == UpdateAction::Check) {
-        checked_.version = L"0.5.14";
+        checked_.version = L"0.5.15";
         checked_.notes = L"修复部分渐进式 JPEG 大图无法打开的问题。";
         checked_.bytes = 8700000;
     }

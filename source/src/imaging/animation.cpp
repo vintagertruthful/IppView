@@ -21,7 +21,7 @@ std::unique_ptr<AnimationDecoder> openAnimation(const AnimationRequest& request,
     case AnimationFormat::Webp: return openWebpAnimation(request.path, request.fileBytes, request.autoExif,
                                                          request.embeddedIcc, request.archiveData);
 #ifdef IPPVIEW_JXL
-    case AnimationFormat::Jxl: return openJxlAnimation(request);
+    case AnimationFormat::Jxl: return openJxlAnimation(request, cancelled);
 #endif
     case AnimationFormat::Heif:
 #ifdef IPPVIEW_IPPSTILL_SEQUENCE
@@ -103,7 +103,7 @@ AnimationFrame AnimationPlayback::operator()(const AnimationRequest& request, co
         if (!decoder || decoder->frameCount < 2 || !decoder->setOutputSize(request.width, request.height) ||
             cancelled()) return {};
         if (!request.target) {
-            if (!decoder->canSeek() && !decoder->next(false).delayMs) return {};
+            if (!decoder->canSeek() && !decoder->decodeAt(0, false, cancelled).delayMs) return {};
             nextIndex_ = 1;
         }
         backing_ = request.archiveData;

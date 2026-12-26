@@ -190,6 +190,7 @@ public:
     static LRESULT CALLBACK borderlessTitleProc(HWND window, UINT message, WPARAM wp, LPARAM lp);
 
 private:
+    friend struct AppChecks; // build-kit/check_core_review.cpp
     HWND window{}, canvas{};
     int smokeExit{};
     bool shuttingDown_{};
@@ -290,7 +291,9 @@ private:
     int captionHeight_{}, captionPinLeft_{};
     int galleryCaptionRight_{};
     HWND outsideTitle_{}, insideTitle_{}, readingPanel_{}, readingPopup_{}, readingTooltip_{}, readingReminder_{}, readingActivePanel_{};
-    std::array<HWND, 3> readingButtons_{};
+    struct ReadingButtons {
+        HWND width{}, lock{}, borderless{}, exit{};
+    } readingButtons_;
     std::array<HWND, 3> visionButtons_{};
     HWND hdrButton_{};
     HWND folderSortButton_{};
@@ -324,6 +327,7 @@ private:
     bool limitedCpu_{};
     bool registeredDropTarget_{};
     bool loading_{}, scanning_{};
+    bool holdBrowseFrame_{};
     bool selectingFolder_{};
     bool folderScanDeferred_{};
     bool fullscreen_{}, borderless_{}, dragging_{}, seeking_{}, externalOverview_{}, movingOverview_{}, overviewMoved_{};
@@ -447,6 +451,7 @@ private:
     unsigned quickFitWidth_{}, quickFitHeight_{};
     unsigned cachedPngWidth_{}, cachedPngHeight_{};
     bool pngCacheStarted_{};
+    unsigned pngCacheAttempts_{};
     unsigned pngDiskDetailMisses_{}, diskDetailHits_{};
     bool diskPreviewHit_{};
     bool animationPlaying_{}, animationEnded_{}, animationRequestPending_{};
@@ -481,6 +486,7 @@ private:
     SmokeOptions smoke_;
     FILE* smokeDetailEvents_{};
     std::uint64_t smokeFrameCount_{};
+    std::uint64_t smokeJpegDetailRequests_{};
     unsigned smokeReadingFrames_{}, smokeReadingCovered_{}, smokeReadingRequests_{};
     double smokeReadingOffset_{}, smokeReadingDecodeMs_{};
     bool smokePreviewReused_{};
@@ -580,7 +586,12 @@ private:
     void layoutReadingHint();
     auto readingTools() const {
         return std::array{visionButtons_[0], visionButtons_[1], visionButtons_[2], hdrButton_,
-                          folderSortButton_, canvasRead_, readingButtons_[0], readingButtons_[1], readingButtons_[2]};
+                          folderSortButton_, canvasRead_, readingButtons_.width, readingButtons_.lock,
+                          readingButtons_.borderless, readingButtons_.exit};
+    }
+    bool showsReadingGrip() const {
+        return readingActivePanel_ && !readingExpanded_ && !visionCrop_ &&
+               (reading() || prefs_.readingTools != ReadingToolsMode::Timed);
     }
     bool canSortFolder() const;
     void openFolderSort();
@@ -591,7 +602,7 @@ private:
     Rect readingGripBounds() const;
     Rect readingStripBounds(int width, int height) const;
     void positionReadingPanel(HWND panel, Rect bounds);
-    void moveReadingTools(HWND panel);
+    void moveReadingTools(HWND panel, POINT client);
     void finishReadingDrag(bool save);
     void setReadingExpanded(bool expanded);
     void suppressReadingReveal();
@@ -624,7 +635,7 @@ private:
     std::vector<VisionMark> visionMarks() const;
     void hideReadingReminder();
     void placeReadingBubble(HWND& bubble, HWND button, const std::wstring& text, bool reminder, BYTE alpha);
-    void presentReadingOverlay(HWND overlay, BYTE alpha, HDC print = nullptr);
+    void presentReadingOverlay(HWND overlay, BYTE alpha, HDC print = nullptr, FILE* snapshot = nullptr);
     void invalidateReadingOverlay();
     int readingControlsTop() const { return dip(borderless_ ? 38 : 12); }
     void paintReadingPanel(HDC dc, RECT rect);
@@ -649,6 +660,7 @@ private:
     float previewDensity() const;
     bool expensivePngDetail() const;
     bool viewInMotion() const { return viewMotionUntil_ != Clock::time_point{}; }
+    bool deferProgressiveDetail() const { return image_.progressiveJpeg && !reading() && viewInMotion(); }
     bool panHeld() const { return viewMotionUntil_ == Clock::time_point::max(); }
     void beginViewMotion();
     bool cancelViewMotion();
@@ -667,6 +679,8 @@ private:
     void noteIppStillDetailIntent(DetailRegion needed, float scale, bool moving);
     void presentIppStillDetail();
     void schedulePngCache();
+    void cancelPngCache();
+    void clearSourceCaches();
     DiskCacheOptions configuredDiskCache() const;
     void submitDiskWrite(DiskCacheWrite write, bool region = false);
     void applyPngCache();
@@ -752,6 +766,7 @@ private:
     HWND captionButton(WPARAM hit) const;
     void releaseCaptionButton(const POINT* screen);
     void updateBorderlessTitle();
+    void syncBorderlessText();
     void revealBorderlessTitle();
     void hideBorderlessTitle();
     void tickBorderlessTitle();

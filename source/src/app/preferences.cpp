@@ -1,4 +1,5 @@
 #include "preferences.h"
+#include "ocr_languages.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -387,6 +388,8 @@ Preferences loadPreferences(const fs::path& path) {
     if (!root) return result;
     result.viewerPlacement = readViewerPlacement(root.Get());
     result.ocrExternal = stringValue(root.Get(), L"vision", L"ocrExternal");
+    if (const auto* reader = findOcrLanguage(stringValue(root.Get(), L"vision", L"ocrLanguage")))
+        result.ocrLanguage = reader->id;
     if (stringValue(root.Get(), L"appearance", L"language") == L"en") result.language = Language::English;
     const auto theme = stringValue(root.Get(), L"appearance", L"theme");
     if (theme == L"dark") result.theme = Theme::Dark;
@@ -509,6 +512,8 @@ bool savePreferences(const fs::path& path, const Preferences& before, const Pref
     if (FAILED(root->GetNamedValue(HStringReference(L"version").Get(), &version)) &&
         (FAILED(values->CreateNumberValue(1, &version)) || FAILED(root->SetNamedValue(HStringReference(L"version").Get(), version.Get()))))
         return false;
+    if (before.ocrLanguage != settings.ocrLanguage &&
+        !writeString(L"vision", L"ocrLanguage", settings.ocrLanguage.c_str())) return false;
     if (before.ocrExternal != settings.ocrExternal &&
         !writeString(L"vision", L"ocrExternal", settings.ocrExternal.c_str())) return false;
     if (before.language != settings.language && !writeString(L"appearance", L"language",

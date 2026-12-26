@@ -5,7 +5,7 @@
 
 namespace ippview {
 
-// Serialize memory-intensive RAW, JPEG and JPEG XL decodes, including export.
+// Serialize large RAW, JPEG, JPEG XL and disk-backed Adam7 decodes, including export.
 inline std::timed_mutex largeDecodeMutex;
 
 inline std::unique_lock<std::timed_mutex> lockLargeDecode(const auto& cancelled) {

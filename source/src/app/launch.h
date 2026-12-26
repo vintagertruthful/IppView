@@ -14,6 +14,8 @@ struct ProbeOptions {
     fs::path report, exportPath;
     unsigned page{}, archiveIndex{};
     bool rawFull{}, linearColor{}, animation{}, source{};
+    unsigned turns{};
+    bool flipX{}, flipY{}, warmRows{};
 };
 
 enum class SmokeUpdate { None, Available, Timeout };

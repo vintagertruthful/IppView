@@ -222,6 +222,7 @@ public:
     bool draw(const View& view, Point image, const CanvasAppearance& appearance);
 
 private:
+    friend struct RendererChecks; // build-kit/check_core_review.cpp
     struct DetailBitmap {
         DetailRegion region{};
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;

@@ -496,6 +496,7 @@ struct ImageEditor::State {
     PixelBuffer base, rendered;
     std::vector<Mark> marks;
     size_t cursor{};
+    std::uint64_t editRevision{};
     std::optional<size_t> savedAt{0};
     std::optional<Mark> gesture;
     std::optional<Mark> textDraft;
@@ -1466,6 +1467,7 @@ struct ImageEditor::State {
     }
 
     void rebuild(size_t target = 0) {
+        ++editRevision;
         if (target == cursor + 1) {
             applyEdit(marks[cursor]);
         } else if (cursor == target + 1 && isMirror(marks[target].tool)) {
@@ -1489,6 +1491,7 @@ struct ImageEditor::State {
     }
 
     void add(Mark mark, bool paintedLive = false) {
+        ++editRevision;
         if (savedAt && *savedAt > cursor) savedAt.reset();
         marks.resize(cursor);
         marks.push_back(std::move(mark));
@@ -1852,21 +1855,26 @@ struct ImageEditor::State {
         else InvalidateRect(window, &viewport, FALSE);
     }
 
-    PixelBuffer cropped() const {
+    // Borrow the current frame for synchronous consumers. A subrectangle needs
+    // its own tightly packed rows, owned by the caller until encoding finishes.
+    const PixelBuffer& selectionPixels(PixelBuffer& storage) const {
         const auto& buffer = pixels();
         const auto w = static_cast<unsigned>(crop.right - crop.left), h = static_cast<unsigned>(crop.bottom - crop.top);
-        PixelBuffer result{w, h, std::vector<std::uint8_t>(static_cast<size_t>(w) * h * 4)};
+        if (!crop.left && !crop.top && w == buffer.width && h == buffer.height) return buffer;
+        storage = {w, h, std::vector<std::uint8_t>(static_cast<size_t>(w) * h * 4)};
+        storage.alpha = buffer.alpha;
         for (unsigned y = 0; y < h; ++y)
-            std::memcpy(result.bgra.data() + static_cast<size_t>(y) * w * 4,
+            std::memcpy(storage.bgra.data() + static_cast<size_t>(y) * w * 4,
                         buffer.bgra.data() + (static_cast<size_t>(crop.top + y) * buffer.width + crop.left) * 4,
                         static_cast<size_t>(w) * 4);
-        return result;
+        return storage;
     }
 
     void warn(const wchar_t* message) const { MessageBoxW(window, tr(message), tr(L"编辑图片"), MB_ICONWARNING); }
 
     void save(bool choose) {
         if (!ready()) return;
+        const auto savingRevision = editRevision;
         fs::path target = destination;
         std::optional<PictureRevision> expected = revision;
         bool original = !target.empty() && target == source.decode.path;
@@ -1932,8 +1940,11 @@ struct ImageEditor::State {
             warn(L"输出尺寸无效或过大。");
             return;
         }
-        auto output = cropped();
-        if (resize) output = resizePicture(output, outWidth, outHeight);
+        if (!ready() || editRevision != savingRevision) return;
+        PixelBuffer storage;
+        const auto& selection = selectionPixels(storage);
+        if (resize) storage = resizePicture(selection, outWidth, outHeight);
+        const auto& output = resize ? storage : selection;
         if (output.bgra.empty()) { warn(L"无法保存编辑后的图片。"); return; }
         auto warning = target.filename().native() + L"\n";
         if (source.previewOnly) warning += std::wstring(tr(L"仅预览")) + L" · ";
@@ -1943,6 +1954,9 @@ struct ImageEditor::State {
             L"目标文件已存在。替换它？");
         if (MessageBoxW(window, warning.c_str(), tr(L"编辑图片"),
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+        // The confirmation dialog pumps messages. Never save a different edit
+        // (including undo followed by a new mark at the same history position).
+        if (!ready() || editRevision != savingRevision) return;
         if (!savePicture(target, output, *format, expected, expected.has_value(), options.jpegQuality)) {
             warn(L"无法保存编辑后的图片。");
             return;
@@ -2054,11 +2068,13 @@ struct ImageEditor::State {
         case Ink:
             if (const auto color = pickEditorColor(window, ink, dark, highContrast)) setInk(*color);
             break;
-        case Copy:
-            if (copyPicture(window, cropped())) success(L"已复制图片到剪贴板。");
+        case Copy: {
+            PixelBuffer storage;
+            if (copyPicture(window, selectionPixels(storage))) success(L"已复制图片到剪贴板。");
             else warn(L"无法写入剪贴板。");
             refresh();
             return;
+        }
         case SaveAs: save(true); return;
         case Save: save(false); return;
         default: return;

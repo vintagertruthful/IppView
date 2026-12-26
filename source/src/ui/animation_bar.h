@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dib_surface.h"
 #include "preferences.h"
 #include "view.h"
 #include <windows.h>
@@ -31,11 +32,7 @@ public:
 private:
     HWND owner_, canvas_, window_{}, slider_{}, hot_{};
     HFONT font_{};
-    HDC surface_{};
-    HBITMAP bitmap_{};
-    HGDIOBJ oldBitmap_{};
-    std::uint32_t* pixels_{};
-    SIZE surfaceSize_{};
+    DibSurface surface_;
     std::array<HWND, 4> buttons_{};
     std::array<RECT, 4> buttonBoxes_{};
     RECT sliderBox_{}, countBox_{};
@@ -66,8 +63,6 @@ private:
     void dragTo(POINT point);
     void finishDrag();
     void requestRedraw();
-    bool makeSurface(SIZE size);
-    void releaseSurface();
     bool render();
     void present();
     void drawRounded(RECT rect, float radius, COLORREF color);

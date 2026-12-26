@@ -42,6 +42,12 @@ void App::advanceWheelZoom(Clock::time_point now) {
     const auto elapsed = now - motion.start;
     if (elapsed >= duration) {
         wheelZoom_.reset();
+        // A notch finishes before the next one arrives. Present its final transform,
+        // but leave the progressive JPEG crop to the gesture's idle timer.
+        if (deferProgressiveDetail()) {
+            invalidateCanvas();
+            return;
+        }
         // Do not leave a finished zoom using the moving filter until the
         // unrelated pan/resize idle timer fires.
         if (!dragging_ && !liveResize_) finishViewMotion();
@@ -55,7 +61,8 @@ void App::advanceWheelZoom(Clock::time_point now) {
     frame.pan.x = std::lerp(motion.from.pan.x, view_.pan.x, t);
     frame.pan.y = std::lerp(motion.from.pan.y, view_.pan.y, t);
     motion.next = std::min(motion.start + duration, now + microseconds(3500));
-    if (!expensivePngDetail() && elapsed >= milliseconds(13) && pendingDetail_ && !pendingDetail_->submittedAt &&
+    if (!expensivePngDetail() && !deferProgressiveDetail() &&
+        elapsed >= milliseconds(13) && pendingDetail_ && !pendingDetail_->submittedAt &&
         !dragging_ && !liveResize_) requestDetail();
 }
 
@@ -175,8 +182,7 @@ std::optional<Overview> App::overview() const {
     const float roomX = size.x - width, roomY = size.y - height;
     const auto saved = prefs_.navigatorCanvas;
     const float left = saved ? roomX * saved->x / 10000.0f : std::max(0.0f, roomX - dip(16));
-    const auto defaultTop = (readingHint_ || reading() || canSortFolder() || canPlayLivePhoto() || showHdrSwitch() ||
-        (hasImage() && prefs_.visionToolbar && !inWebtoon())) ? readingControlsTop() + dip(44) : dip(12);
+    const auto defaultTop = !slideshow_ || reading() ? readingControlsTop() + dip(44) : dip(12);
     const float top = saved ? roomY * saved->y / 10000.0f : std::min(roomY, static_cast<float>(defaultTop));
     return makeOverview({left, top, left + width, top + height}, displayView().bounds(size, imageSize()), size,
                         static_cast<float>(dip(8)), static_cast<float>(dip(22)));

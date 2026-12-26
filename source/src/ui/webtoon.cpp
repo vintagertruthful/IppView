@@ -27,6 +27,8 @@ struct Webtoon::Chapter {
     std::uint64_t tileRequests{}, tileReuses{}, tileEvictions{}, tileMissFrames{}, tilePeakBytes{};
     HWND window{};
     UINT message{};
+    // Published with the measured pages. Sorting changes order_, never this page ID.
+    std::optional<size_t> initialPage;
 
     // Owned first by measure(), then by the single pixel worker. Only counters cross to the UI.
     ArchiveImage member;
@@ -109,7 +111,7 @@ std::vector<Webtoon::Page> Webtoon::measure(const LayoutRequest& request, const 
         const auto candidate = [](const ArchiveItem& item) { return isWebtoonPath(archiveSaveName(item.name)); };
         c.total = std::ranges::count_if(archive.images, candidate);
         const auto visit = [&](const ArchiveImage& entry, const ArchiveBytes& prefix) {
-            if (cancelled() || entry.item().size > archiveEntryLimit) return;
+            if (cancelled()) return;
             if (archiveNeedsPassword(prefix.status)) c.status = prefix.status;
             std::optional<RegionRequest> header;
             if (prefix.status == ArchiveStatus::Ok && prefix.data && !prefix.data->empty()) {
@@ -132,17 +134,6 @@ std::vector<Webtoon::Page> Webtoon::measure(const LayoutRequest& request, const 
             return {};
         }
         if (c.status != ArchiveStatus::Ok || cancelled()) return {};
-        // Some archive readers omit oversized members entirely from the prefix stream.
-        auto entry = request.archive;
-        for (entry.index = 0; entry.index < archive.images.size(); ++entry.index) {
-            if (cancelled()) return {};
-            if (entry.item().size <= archiveEntryLimit || !candidate(entry.item())) continue;
-            RegionRequest limited;
-            limited.path = archive.path;
-            limited.webtoonLimited = true;
-            pages.push_back({std::move(limited), 0, entry});
-            ++c.inspected;
-        }
         // Tail metadata can be outside the prefix. Finish the sequential visitor before
         // asking the same reader for a complete member, and recheck animation status.
         for (auto& page : pages) {
@@ -191,10 +182,21 @@ std::vector<Webtoon::Page> Webtoon::measure(const LayoutRequest& request, const 
     }
     // A header alone never qualifies a chapter. Verify two actual decodes, starting
     // near the selected member. Remaining pages are checked when first requested.
-    const auto first = std::ranges::find_if(pages, [&](const Page& page) {
+    auto first = std::ranges::find_if(pages, [&](const Page& page) {
         return request.archive ? page.archive == request.archive : page.source.path == request.path;
     });
-    const auto start = static_cast<size_t>(first - pages.begin());
+    // Shell paths may differ in case from directory entries. Confirm file identity
+    // off the UI thread so a case-sensitive directory cannot select a sibling.
+    if (!request.archive && first == pages.end()) {
+        first = std::ranges::find_if(pages, [&](const Page& page) {
+            const auto& path = page.source.path;
+            std::error_code error;
+            return CompareStringOrdinal(path.c_str(), -1, request.path.c_str(), -1, TRUE) == CSTR_EQUAL &&
+                   std::filesystem::equivalent(path, request.path, error);
+        });
+    }
+    if (first != pages.end()) c.initialPage = static_cast<size_t>(first - pages.begin());
+    const auto start = c.initialPage.value_or(0);
     for (size_t i = 0; i < pages.size() && c.verified < 2; ++i) {
         if (cancelled()) return {};
         const auto id = (start + i) % pages.size();
@@ -235,13 +237,7 @@ bool Webtoon::applyLayout(const std::vector<std::filesystem::path>& files, const
             std::iota(order_.begin(), order_.end(), size_t{});
             updateHeights();
         } else reorder(files, archive);
-        // Removing animated members may shift the original ordinal.
-        const auto& start = result->first.path;
-        const auto match = std::ranges::find_if(order_, [&](size_t id) {
-            const auto& page = pages_[id];
-            if (archive) return page.archive == archive;
-            return CompareStringOrdinal(page.source.path.c_str(), -1, start.c_str(), -1, TRUE) == CSTR_EQUAL;
-        });
+        const auto match = std::ranges::find(order_, result->first.chapter->initialPage.value_or(pages_.size()));
         // Automatic entry must never substitute the first page for the file the user opened.
         if (requireSelectedPage && (match == order_.end() || !pages_[*match].verified)) {
             pages_.clear();

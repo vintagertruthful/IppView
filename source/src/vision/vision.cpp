@@ -1,12 +1,9 @@
 #include "vision.h"
 #include "win_handle.h"
 #include "image_actions.h"
-#include "ocr_component_api.h"
 #include "local_ocr.h"
 
 #include <windows.h>
-#include <bcrypt.h>
-#include <cwctype>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -19,42 +16,6 @@
 
 namespace ippview {
 namespace {
-namespace fs = std::filesystem;
-constexpr size_t maxComponent = 32 * 1024 * 1024;
-bool trusted(std::span<const char> bytes, std::string_view expected) {
-    if (bytes.empty() || bytes.size() > maxComponent || expected.size() != 64) return false;
-    BCRYPT_ALG_HANDLE algorithm{};
-    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
-    BCRYPT_HASH_HANDLE hash{};
-    std::array<unsigned char, 32> digest{};
-    const bool valid = BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) >= 0 &&
-        BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data())),
-                       static_cast<ULONG>(bytes.size()), 0) >= 0 &&
-        BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) >= 0;
-    if (hash) BCryptDestroyHash(hash);
-    BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (!valid) return false;
-    constexpr std::string_view hex = "0123456789abcdef";
-    for (size_t index = 0; index < digest.size(); ++index)
-        if (expected[index * 2] != hex[digest[index] >> 4] ||
-            expected[index * 2 + 1] != hex[digest[index] & 15]) return false;
-    return true;
-}
-
-WinHandle openComponent(const fs::path& path) {
-    return takeHandle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
-}
-std::vector<char> componentBytes(HANDLE file) {
-    LARGE_INTEGER length{};
-    if (!file || !GetFileSizeEx(file, &length) ||
-        length.QuadPart <= 0 || length.QuadPart > maxComponent) return {};
-    std::vector<char> bytes(static_cast<size_t>(length.QuadPart));
-    DWORD count{};
-    if (!ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) ||
-        count != bytes.size()) return {};
-    return bytes;
-}
-
 struct Recognition {
     const std::atomic<std::uint64_t>& latest;
     const VisionRequest& request;
@@ -81,30 +42,27 @@ std::wstring wide(std::string_view text) {
 }
 
 VisionResult words(const VisionRequest& request, Recognition& run, const PixelBuffer& pixels) {
-    const auto emit = [](void* context, const OcrWordView& word) {
-        auto& run = *static_cast<Recognition*>(context);
-        if (run.stopped() || run.items.size() == 12000) return false;
-        auto text = wide(word.text);
-        const auto nonspace = [](wchar_t ch) { return ch == L'\t' || !std::iswspace(ch); };
-        const auto first = std::ranges::find_if(text, nonspace);
-        if (first == text.end()) return true;
-        const auto last = std::find_if(text.rbegin(), text.rend(), nonspace).base();
-        text = std::wstring(first, last);
-        if (!text.empty()) run.items.push_back({std::move(text), run.source({
-            static_cast<float>(word.left), static_cast<float>(word.top),
-            static_cast<float>(word.right), static_cast<float>(word.bottom)}), word.newLine});
-        return true;
-    };
-    const auto cancel = [](void* context) { return static_cast<Recognition*>(context)->stopped(); };
-    if (!localOcrAvailable(request.external)) return {{}, L"OCR 程序不可用。请在「设置 → 高级与扩展」重新选择。"};
-    const auto file = openComponent(request.external);
-    const auto expected = _wcsicmp(request.external.filename().c_str(), L"IppOCR.exe") == 0 ?
-        ippOcrHash : localOcrHash;
-    if (!trusted(componentBytes(file.get()), expected)) return {{}, L"OCR 版本校验失败，请重新选择已验证的程序。"};
-    const int code = runLocalOcr(request, pixels, &run, emit, cancel);
-    if (code == 1) return {{}, L"OCR 识别失败。请检查模型文件和运行库。"};
-    if (code == 2 || run.stopped()) return {};
-    if (code) return {{}, L"无法识别这张图的文字。"};
+    const OcrTask task{request, run.latest};
+    switch (task.run(pixels, run.items)) {
+    case OcrStatus::Unavailable:
+        return {{}, L"OCR 程序不可用。请在「设置 → 高级与扩展」重新选择。"};
+    case OcrStatus::Untrusted:
+        return {{}, L"OCR 版本校验失败，请重新选择已验证的程序。"};
+    case OcrStatus::RequiresUpgrade:
+        return {{}, L"该语言需要 IppOCR v0.2.0。请升级组件或选择自动。"};
+    case OcrStatus::LanguageMissing:
+        return {{}, L"未安装所选语言。请重新选择 IppOCR 便携包补装。"};
+    case OcrStatus::Invalid:
+        return {{}, L"OCR 识别失败。请检查模型文件和运行库。"};
+    case OcrStatus::Cancelled:
+        return {};
+    case OcrStatus::Success:
+        break;
+    }
+    // Decide in reading coordinates, before mapping rotated or mirrored boxes back to the image.
+    markOcrContinuations(run.items);
+    for (auto& item : run.items) item.source = run.source(item.source);
+    if (run.stopped()) return {};
     return {std::move(run.items), {}};
 }
 
@@ -161,6 +119,36 @@ bool cjk(wchar_t c) {
     return (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) ||
            (c >= 0xff01 && c <= 0xff60);
 }
+
+bool sameTextBlock(const VisionItem& previous, const VisionItem& current) {
+    const auto& a = previous.source;
+    const auto& b = current.source;
+    const float h = std::min(a.height(), b.height());
+    // Reject same-row cells, paragraph gaps, changes in type size and column jumps.
+    if (h <= 0 || std::max(a.height(), b.height()) > 1.5f * h ||
+        b.top - a.bottom > .85f * h || b.top - a.top < .5f * h ||
+        std::min(a.right, b.right) <= std::max(a.left, b.left)) return false;
+    // Allow a first-line indent to end, but keep the start of the next paragraph.
+    if (b.left - a.left > h || a.left - b.left > 2.5f * h) return false;
+    const std::wstring_view text = current.text;
+    if (text.empty() || previous.text.empty() || previous.text.find(L'\t') != text.npos || text.find(L'\t') != text.npos)
+        return false;
+    if (text.starts_with(L"•") || text.starts_with(L"- ") || text.starts_with(L"* ")) return false;
+    const auto n = text.find_first_not_of(L"0123456789");
+    if (n > 0 && n < text.size() && (text[n] == L'、' || text[n] == L')' || text.substr(n, 2) == L". ")) return false;
+    return a.width() >= .65f * b.width() || std::wstring_view(L"。？！.!?").find(previous.text.back()) == std::wstring_view::npos;
+}
+
+bool joinWithSpace(wchar_t left, wchar_t right) {
+    // Chinese, Japanese and Thai normally have no word spaces. Korean uses them.
+    const auto continuous = [](wchar_t c) {
+        return (cjk(c) && !(c >= 0xac00 && c <= 0xd7af)) || (c >= 0x0e00 && c <= 0x0e7f) ||
+               (c >= 0xf900 && c <= 0xfaff);
+    };
+    return !continuous(left) && !continuous(right) &&
+           std::wstring_view(L" \r\n([{-/“‘").find(left) == std::wstring_view::npos &&
+           std::wstring_view(L" \r\n.,;:!?)]}/”’").find(right) == std::wstring_view::npos;
+}
 } // namespace
 
 VisionResult recognizeImage(const VisionRequest& request, const std::atomic<std::uint64_t>& latest) {
@@ -212,22 +200,19 @@ VisionResult recognizeImage(const VisionRequest& request, const std::atomic<std:
 #endif
 }
 
-std::vector<char> verifiedOcrPackage(const std::filesystem::path& path) {
-    // v0.1.0 portable release. Extract only from the bytes checked here.
-    constexpr auto digest = "1fa02af0a63391facc7ea7f5e0d1291c90606db1b7e156f2293007456761621d";
-    const auto file = openComponent(path);
-    auto bytes = componentBytes(file.get());
-    if (!trusted(bytes, digest)) return {};
-    return bytes;
+void markOcrContinuations(std::span<VisionItem> lines) {
+    for (size_t i = 0; i < lines.size(); ++i)
+        lines[i].continuesPrevious = i && lines[i].newLine && sameTextBlock(lines[i - 1], lines[i]);
 }
 
-std::wstring visionText(std::span<const VisionItem> words) {
+std::wstring visionText(std::span<const VisionItem> words, bool joinLines) {
     std::wstring result;
     for (const auto& word : words) {
         if (word.text.empty()) continue;
         if (!result.empty()) {
-            if (word.newLine) result += L"\r\n";
-            else if (!(cjk(result.back()) && cjk(word.text.front()))) result += L' ';
+            if (word.newLine && !(joinLines && word.continuesPrevious)) result += L"\r\n";
+            else if (word.newLine ? joinWithSpace(result.back(), word.text.front()) :
+                     !(cjk(result.back()) && cjk(word.text.front()))) result += L' ';
         }
         result += word.text;
     }

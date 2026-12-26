@@ -4,6 +4,7 @@
 #include "image.h"
 #include "worker.h"
 
+#include <array>
 #include <functional>
 #include <list>
 
@@ -64,6 +65,13 @@ private:
     };
     using Worker = LatestWorker<Request, Result>;
     using RefreshWorker = LatestWorker<RefreshBatch, std::vector<Result>>;
+    struct Slot {
+        std::unique_ptr<Worker> worker;
+        std::optional<size_t> pending;
+        void cancel() {
+            if (std::exchange(pending, std::nullopt)) worker->cancel();
+        }
+    };
 
     HWND owner_{}, window_{};
     HFONT font_{};
@@ -72,10 +80,10 @@ private:
     std::function<void(size_t)> pick_;
     std::function<void(POINT)> hover_;
     std::function<void(const std::filesystem::path&)> sourceChanged_;
-    std::unique_ptr<Worker> worker_;
+    std::array<Slot, 2> slots_;
     std::unique_ptr<RefreshWorker> refreshWorker_;
     std::list<Entry> entries_;
-    std::optional<size_t> pending_, pressed_;
+    std::optional<size_t> pressed_;
     std::optional<int> scrollGrab_;
     size_t selected_{};
     int viewport_{};

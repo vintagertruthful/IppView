@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include "chrome_glyph.h"
+#include "dib_surface.h"
 
 namespace ippview {
 
@@ -33,14 +34,7 @@ private:
         int width{};
     };
 
-    struct Surface {
-        HDC surface{};
-        HBITMAP bitmap{};
-        HGDIOBJ originalBitmap{};
-        std::uint32_t* pixels{};
-        SIZE size{};
-
-        ~Surface();
+    struct Surface : DibSurface {
         bool resize(SIZE next);
     };
 

@@ -290,9 +290,7 @@ bool BlockSource::open(const std::filesystem::path& path, unsigned page, bool em
 
 PixelBuffer BlockSource::read(ImageRegion region, unsigned outWidth, unsigned outHeight,
                               bool nativeColor, const auto& cancelled) const {
-    if (!outWidth || !outHeight || region.x >= width || region.y >= height ||
-        region.width > width - region.x || region.height > height - region.y ||
-        outWidth > region.width || outHeight > region.height) return {};
+    if (!validTiffRegion(region, width, height, outWidth, outHeight)) return {};
     PixelBuffer result{outWidth, outHeight, {}};
     result.bgra.resize(static_cast<size_t>(outWidth) * outHeight * 4);
     const size_t planeBytes = static_cast<size_t>(stride) * blockHeight;

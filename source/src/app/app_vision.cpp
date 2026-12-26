@@ -47,6 +47,7 @@ void App::placeOcrPane() {
             OffsetRect(&box, width + dip(8), 0);
         }
     }
+    if (IsIconic(window) || !IsWindowVisible(window)) SetRectEmpty(&box);
     ocrPane_.layout(window, box, floating, ocrPaneClose, windowDpi(window), font_, headingFont_, darkMode_, highContrast_);
 }
 
@@ -108,7 +109,7 @@ std::wstring App::selectedVisionText() const {
         const auto [first, last] = std::minmax(*visionAnchor_, *visionEnd_);
         words = words.subspan(first, last - first + 1);
     } else return {};
-    return visionText(words);
+    return visionText(words, ocrPane_.joinLines());
 }
 
 std::vector<VisionMark> App::visionMarks() const {
@@ -170,6 +171,7 @@ void App::startVision(bool ocr, bool manual, std::optional<ImageRegion> region, 
     input->manual = manual;
     if (ocr) {
         input->external = prefs_.ocrExternal;
+        input->ocrLanguage = prefs_.ocrLanguage;
         if (const auto error = ocrSetupError(input->external)) {
             showBrowseFeedback(error);
             return;
@@ -312,7 +314,7 @@ void App::applyVision(bool ocr) {
         visionEnd_.reset();
         if (ocrWords_.empty()) showBrowseFeedback(result.error.empty() ? L"未识别到文字。" : result.error.c_str());
         else {
-            ocrPane_.show(visionText(ocrWords_));
+            ocrPane_.show(ocrWords_);
             queueOcrLayout();
             showBrowseFeedback(L"拖选文字，按 Ctrl+C 复制");
         }

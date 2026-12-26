@@ -174,33 +174,9 @@ bool roundNativePopup(HWND window, int diameter) {
 
 } // namespace
 
-StyledContextMenu::Surface::~Surface() {
-    if (originalBitmap) SelectObject(surface, originalBitmap);
-    if (bitmap) DeleteObject(bitmap);
-    if (surface) DeleteDC(surface);
-}
-
 bool StyledContextMenu::Surface::resize(SIZE next) {
-    if (bitmap && size.cx == next.cx && size.cy == next.cy) return true;
     if (next.cx <= 0 || next.cy <= 0 || static_cast<std::uint64_t>(next.cx) * next.cy > 8'000'000) return false;
-    if (!surface) surface = CreateCompatibleDC(nullptr);
-    if (!surface) return false;
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = next.cx;
-    info.bmiHeader.biHeight = -next.cy;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    void* data{};
-    const auto replacement = CreateDIBSection(surface, &info, DIB_RGB_COLORS, &data, nullptr, 0);
-    if (!replacement) return false;
-    const auto previous = SelectObject(surface, replacement);
-    if (!bitmap) originalBitmap = previous;
-    else DeleteObject(bitmap);
-    bitmap = replacement;
-    pixels = static_cast<std::uint32_t*>(data);
-    size = next;
-    return true;
+    return resizeKeepingDC(next);
 }
 
 StyledContextMenu::Shadow::~Shadow() {
@@ -434,15 +410,16 @@ void StyledContextMenu::showShadow(Shadow& shadow, HWND popup, const RECT& panel
     const int height = panel.bottom - panel.top;
     const int radius = std::min({cornerDiameter() / 2, width / 2, height / 2});
     Surface bitmap;
-    if (!bitmap.resize({width + 2 * spread, height + 2 * spread + drop})) {
+    SIZE extent{width + 2 * spread, height + 2 * spread + drop};
+    if (!bitmap.resize(extent)) {
         if (shadow.window) ShowWindow(shadow.window, SW_HIDE);
         return;
     }
-    for (LONG y = 0; y < bitmap.size.cy; ++y) {
-        auto* row = bitmap.pixels + static_cast<size_t>(y) * bitmap.size.cx;
+    for (LONG y = 0; y < extent.cy; ++y) {
+        auto* row = bitmap.row(y);
         const float panelY = y + 0.5f - spread - drop;
         const float dy = std::max({radius - panelY, panelY - (height - radius), 0.0f});
-        for (LONG x = 0; x < bitmap.size.cx; ++x) {
+        for (LONG x = 0; x < extent.cx; ++x) {
             const unsigned edge = roundedCoverage(x - spread, y - spread, width, height, radius);
             if (edge == 255) { row[x] = 0; continue; }
             const float panelX = x + 0.5f - spread;
@@ -463,7 +440,7 @@ void StyledContextMenu::showShadow(Shadow& shadow, HWND popup, const RECT& panel
     if (!shadow.window) return;
     POINT target{panel.left - spread, panel.top - spread}, source{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    const bool shown = UpdateLayeredWindow(shadow.window, nullptr, &target, &bitmap.size, bitmap.surface, &source,
+    const bool shown = UpdateLayeredWindow(shadow.window, nullptr, &target, &extent, bitmap.dc, &source,
                                           0, &blend, ULW_ALPHA) &&
         SetWindowPos(shadow.window, popup, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -535,26 +512,26 @@ void StyledContextMenu::presentPopup(Popup& popup) {
     }
     presenting_ = true;
     printedRows_ = 0;
-    std::memset(popup.pixels, 0, static_cast<size_t>(size.cx) * size.cy * sizeof(*popup.pixels));
-    FillRect(popup.surface, &client, native.hMenu != root_ && nestedBackground_ ? nestedBackground_ : background_);
-    SetViewportOrgEx(popup.surface, client.left, client.top, nullptr);
-    SendMessageW(popup.window, WM_PRINT, reinterpret_cast<WPARAM>(popup.surface), PRF_CLIENT | PRF_ERASEBKGND);
-    SetViewportOrgEx(popup.surface, 0, 0, nullptr);
+    std::memset(popup.pixels, 0, static_cast<size_t>(size.cx) * size.cy * sizeof(std::uint32_t));
+    FillRect(popup.dc, &client, native.hMenu != root_ && nestedBackground_ ? nestedBackground_ : background_);
+    SetViewportOrgEx(popup.dc, client.left, client.top, nullptr);
+    SendMessageW(popup.window, WM_PRINT, reinterpret_cast<WPARAM>(popup.dc), PRF_CLIENT | PRF_ERASEBKGND);
+    SetViewportOrgEx(popup.dc, 0, 0, nullptr);
     if (!printedRows_) {
         menuDiagnostic("root WM_PRINT produced no rows");
         presenting_ = false;
         clipFallback(popup);
         return;
     }
-    paintArrows(popup.surface, popup.window, native.hMenu, bounds);
+    paintArrows(popup.dc, popup.window, native.hMenu, bounds);
     // Keep native menu painting inside the themed panel perimeter before compositing.
-    FrameRect(popup.surface, &client, background_);
+    FrameRect(popup.dc, &client, background_);
     GdiFlush();
 
     const int width = client.right - client.left, height = client.bottom - client.top;
     const int radius = std::min({cornerDiameter() / 2, width / 2, height / 2});
     for (LONG y = 0; y < size.cy; ++y) {
-        auto* row = popup.pixels + static_cast<size_t>(y) * size.cx;
+        auto* row = popup.row(y);
         for (LONG x = 0; x < size.cx; ++x) {
             const unsigned alpha = roundedCoverage(x - client.left, y - client.top, width, height, radius);
             if (alpha == 255) { row[x] |= 0xff000000u; continue; }
@@ -566,7 +543,7 @@ void StyledContextMenu::presentPopup(Popup& popup) {
     }
     POINT source{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    const BOOL updated = UpdateLayeredWindow(popup.window, nullptr, nullptr, &size, popup.surface, &source,
+    const BOOL updated = UpdateLayeredWindow(popup.window, nullptr, nullptr, &size, popup.dc, &source,
                                              0, &blend, ULW_ALPHA);
     if (!updated) menuDiagnostic("root UpdateLayeredWindow failed error=%lu", GetLastError());
     presenting_ = false;
@@ -711,8 +688,9 @@ void StyledContextMenu::paintText(HDC dc, RECT box, const std::wstring& text, CO
     if (text.empty() || IsRectEmpty(&box)) return;
     const LONG width = box.right - box.left, height = box.bottom - box.top;
     const UINT flags = align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-    if (rasterFont_ && textRaster_.resize({std::max(width, textRaster_.size.cx), std::max(height, textRaster_.size.cy)})) {
-        const HDC raster = textRaster_.surface;
+    const SIZE extent{std::max<LONG>(width, textRaster_.width), std::max<LONG>(height, textRaster_.height)};
+    if (rasterFont_ && textRaster_.resize(extent)) {
+        const HDC raster = textRaster_.dc;
         PatBlt(raster, 0, 0, width, height, WHITENESS);
         SetBkColor(raster, RGB(255, 255, 255));
         SetBkMode(raster, OPAQUE);
@@ -726,7 +704,7 @@ void StyledContextMenu::paintText(HDC dc, RECT box, const std::wstring& text, CO
         // Keep the hinted ClearType strokes on an opaque surface. Composite one
         // coverage value per pixel so the popup carries no colored subpixel fringes.
         for (LONG y = 0; y < height; ++y) {
-            auto* row = textRaster_.pixels + static_cast<size_t>(y) * textRaster_.size.cx;
+            auto* row = textRaster_.row(y);
             for (LONG x = 0; x < width; ++x) {
                 const auto pixel = row[x];
                 const unsigned red = (pixel >> 16) & 255, green = (pixel >> 8) & 255, blue = pixel & 255;

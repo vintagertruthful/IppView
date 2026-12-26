@@ -14,6 +14,7 @@ struct UpdateView {
     std::wstring version, notes, message;
     std::uint64_t bytes{};
     unsigned progress{};
+    bool operator==(const UpdateView&) const = default;
 };
 
 } // namespace ippview

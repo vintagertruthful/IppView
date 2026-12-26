@@ -5,6 +5,14 @@
 
 namespace ippview {
 
+// Validate the origin before subtracting so wrapped coordinates cannot pass.
+constexpr bool validTiffRegion(ImageRegion region, unsigned width, unsigned height,
+                               unsigned outWidth, unsigned outHeight) {
+    return outWidth && outHeight && region.x < width && region.y < height &&
+           region.width <= width - region.x && region.height <= height - region.y &&
+           outWidth <= region.width && outHeight <= region.height;
+}
+
 // Weight each source pixel by its exact overlap with the output pixel.
 // Retain only one band of output sums, so tiles need no full-width decoded buffer.
 template<bool withAlpha = false>

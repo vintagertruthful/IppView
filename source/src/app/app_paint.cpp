@@ -243,7 +243,7 @@ bool App::drawCanvas() {
     const bool strip = inWebtoon();
     if (strip) webtoon_->collect(*renderer_, webtoonDraw_, limitedCpu_);
     const auto vision = visionMarks();
-    const auto grip = readingActivePanel_ && !readingExpanded_ && !visionCrop_ && prefs_.readingTools != ReadingToolsMode::Timed ?
+    const auto grip = showsReadingGrip() ?
         std::optional{ReadingGrip{readingGripBounds(), readingDock().second,
             (prefs_.visionToolbar && !qrResults_.empty()) || readingHint_ || reading()}} : std::nullopt;
     CanvasAppearance appearance{
@@ -330,8 +330,26 @@ void App::framePresented(float opacity) {
 }
 
 void App::paintCanvas(HDC dc) {
+    if (loading_ && holdBrowseFrame_ && renderer_ && !dropCue_ && !firstFramePixels_) {
+        RECT viewport{};
+        // Leave a fully covered frame on screen until the new image is ready.
+        // Exposed or resized areas still need the normal background paint.
+        if (renderer_->transparent() ||
+            (GetClientRect(canvas, &viewport) && renderer_->compositionCovers(viewport))) return;
+    }
     syncCanvasComposition();
     if (hasImage() && drawCanvas()) return;
+    if (loading_ && !hasImage()) {
+        // Publish the background and the static label together. Do not expose
+        // a cleared canvas between the previous presentation and this one.
+        RECT bounds{}, dirty{};
+        GetClientRect(canvas, &bounds);
+        if (GetClipBox(dc, &dirty) == ERROR) dirty = bounds;
+        if (!IsRectEmpty(&dirty))
+            paintBuffered(dc, dirty, [&](HDC buffer) { paintCanvasFallback(buffer, bounds); });
+        if (renderer_) renderer_->hidePresentation();
+        return;
+    }
     if (renderer_) renderer_->hidePresentation();
     if (hasImage() && !dropCue_) {
         finishBrowseFrame();
@@ -386,15 +404,7 @@ void App::paintCanvasFallback(HDC dc, RECT rect) {
                      DT_CENTER | DT_SINGLELINE | DT_VCENTER);
             return;
         }
-        const int radius = dip(10);
-        const LONG x = rect.right / 2;
-        BOOL animate = TRUE;
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
-        const float phase = -90.0f + (animate && !highContrast_ ? static_cast<float>(GetTickCount64() % 900) * .4f : 0.0f);
-        drawLoadingRing(dc, {x - radius, center - 3 * radius, x + radius, center - radius},
-                        colors_.accent, phase, 2.0f * dpi_);
-        drawText(dc, font_, muted, tr(L"正在加载…"), {0, center, rect.right, center + dip(30)},
-                 DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        drawText(dc, font_, muted, tr(L"正在加载"), rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         return;
     }
     const int icon = dip(48);
@@ -560,7 +570,7 @@ void App::paintButton(HWND button, HDC dc, RECT rect) {
         const bool enabled = IsWindowEnabled(button) != FALSE;
         const bool hot = readingHover_ == button && enabled;
         const bool selected = (id == ReadingLock && readingLocked_) || readingMenuOpen_ == button ||
-            (id == ToggleHdr && renderer_->usingHdrOutput()) ||
+            (id == Borderless && borderless_) || (id == ToggleHdr && renderer_->usingHdrOutput()) ||
             (id == ScanQr && presentingVision_) || (id == RecognizeText && (visionOcrPending_ || !ocrWords_.empty()));
         const bool pressed = enabled && (Button_GetState(button) & BST_PUSHED) != 0;
         const bool focused = (id != ToggleHdr || readingKeyboardFocus_ == button || highContrast_) && GetFocus() == button &&
@@ -578,7 +588,8 @@ void App::paintButton(HWND button, HDC dc, RECT rect) {
         const auto glyph = id == ScanQr ? Glyph::QrCode : id == RecognizeText ? Glyph::OcrText :
             id == PlayLivePhoto ? Glyph::Play : id == FolderSortMenu ? Glyph::Sort :
             id == LongImageReading ? Glyph::LongImageEnter : id == ReadingWidthMenu ? Glyph::LongImageWidth :
-            id == ReadingExit ? Glyph::LongImageExit : readingLocked_ ? Glyph::LongImageLock : Glyph::LongImageUnlock;
+            id == Borderless ? Glyph::Borderless : id == ReadingExit ? Glyph::LongImageExit :
+            readingLocked_ ? Glyph::LongImageLock : Glyph::LongImageUnlock;
         fill(dc, rect, surface);
         if (focused) {
             RECT ring = rect;

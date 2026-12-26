@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dib_surface.h"
 #include "preferences.h"
 #include <algorithm>
 #include <dwmapi.h>
@@ -45,58 +46,15 @@ LRESULT compactChromeResizeHit(HWND window, POINT screen);
 void paintChromeClientCorners(HWND window, HWND surface, HDC dc);
 void paintChromeFrame(HWND window, COLORREF color, COLORREF outline);
 
-struct ChromeSurface {
-    HDC dc{};
-    HBITMAP bitmap{};
-    HGDIOBJ original{};
-    int width{}, height{};
-    BYTE* pixels{};
-
-    ~ChromeSurface() { clear(); }
-
-    void clear() {
-        if (original) SelectObject(dc, original);
-        if (bitmap) DeleteObject(bitmap);
-        if (dc) DeleteDC(dc);
-        dc = nullptr;
-        bitmap = nullptr;
-        original = nullptr;
-        pixels = nullptr;
-        width = height = 0;
-    }
-
+struct ChromeSurface : DibSurface {
     bool resize(HDC screen, int w, int h) {
-        if (w <= 0 || h <= 0) return false;
         // Reuse the allocated surface for nearby dimensions during live layout.
         constexpr int block = 128;
-        w = (w + block - 1) / block * block;
-        h = (h + block - 1) / block * block;
-        if (bitmap && width == w && height == h) return true;
-        clear();
-        dc = CreateCompatibleDC(screen);
-        BITMAPINFO format{};
-        format.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        format.bmiHeader.biWidth = w;
-        format.bmiHeader.biHeight = -h;
-        format.bmiHeader.biPlanes = 1;
-        format.bmiHeader.biBitCount = 32;
-        void* bits{};
-        bitmap = dc ? CreateDIBSection(screen, &format, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
-        if (bitmap) original = SelectObject(dc, bitmap);
-        if (!original || original == HGDI_ERROR) { original = nullptr; clear(); return false; }
-        width = w;
-        height = h;
-        pixels = static_cast<BYTE*>(bits);
-        return true;
-    }
-
-    void swap(ChromeSurface& other) {
-        std::swap(dc, other.dc);
-        std::swap(bitmap, other.bitmap);
-        std::swap(original, other.original);
-        std::swap(width, other.width);
-        std::swap(height, other.height);
-        std::swap(pixels, other.pixels);
+        constexpr int limit = INT_MAX - (block - 1);
+        if (w <= 0 || h <= 0 || w > limit || h > limit) return false;
+        const int paddedWidth = (w + block - 1) / block * block;
+        const int paddedHeight = (h + block - 1) / block * block;
+        return DibSurface::resize({paddedWidth, paddedHeight}, screen);
     }
 };
 
@@ -194,6 +152,5 @@ inline void drawSelectionMark(HDC dc, RECT box, int unit, COLORREF ink) {
     fillChrome(dc, {x - 4 * unit, box.bottom - 4 * unit, x + 4 * unit, box.bottom - 2 * unit}, ink);
 }
 
-void drawLoadingRing(HDC dc, const RECT& rect, COLORREF color, float phase, float width);
 
 } // namespace ippview

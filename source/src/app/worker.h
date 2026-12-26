@@ -91,6 +91,11 @@ public:
         return {exceptions_, allocationFailures_, notificationFailures_, completed_.has_value()};
     }
 
+    [[nodiscard]] bool missedNotification() {
+        std::scoped_lock lock(mutex_);
+        return completed_.has_value() && notificationMissed_;
+    }
+
     std::optional<std::pair<Request, Result>> take() {
         std::scoped_lock lock(mutex_);
         return std::exchange(completed_, std::nullopt);
@@ -120,7 +125,8 @@ private:
 
     void notifyLocked() {
         // Keep the completion available to take() if the message queue is unavailable.
-        if (window_ && !PostMessageW(window_, ready_, 0, 0)) ++notificationFailures_;
+        notificationMissed_ = window_ && !PostMessageW(window_, ready_, 0, 0);
+        if (notificationMissed_) ++notificationFailures_;
     }
 
     std::atomic<std::uint64_t> generation_{};
@@ -130,6 +136,7 @@ private:
     std::optional<Request> pending_;
     std::optional<std::pair<Request, Result>> completed_;
     std::uint64_t exceptions_{}, allocationFailures_{}, notificationFailures_{};
+    bool notificationMissed_{};
     HWND window_{};
     UINT ready_{};
     // Last member: joins before the queue, counters and mutex are destroyed.

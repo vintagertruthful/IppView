@@ -12,12 +12,6 @@ struct PreviewTexture {
     PixelBuffer thumbnail;
 };
 
-struct CachedPreview {
-    DecodeRequest request;
-    DecodedPreview preview;
-    std::optional<PreviewTexture> texture;
-};
-
 [[nodiscard]] inline bool canCachePreview(const DecodedPreview& preview, bool hasTexture) {
     if (preview.image.rawSource == RawSource::Full || preview.image.archiveTemp || (!preview.pixels && !hasTexture)) return false;
     // Archive bytes share the same two preview slots, never a separate cache.
@@ -38,45 +32,20 @@ public:
 
     std::shared_ptr<const PixelBuffer> displayed;
     DecodeRequest displayedRequest;
-    std::optional<PreviewTexture> loadingTexture;
+    PreviewCache() = default;
+    PreviewCache(const PreviewCache&) = delete;
+    PreviewCache& operator=(const PreviewCache&) = delete;
 
-    [[nodiscard]] const CachedPreview* find(const DecodeRequest& request) const {
-        const auto it = std::ranges::find_if(entries_, [&](const CachedPreview& entry) {
-            return coversPreview(entry.request, request, &entry.preview.image);
-        });
-        return it == entries_.end() ? nullptr : &*it;
-    }
-
-    void forget(const DecodeRequest& request) {
-        std::erase_if(entries_, [&](const CachedPreview& entry) {
-            return samePreviewItem(entry.request, request);
-        });
-    }
-
-    void forgetFile(const std::filesystem::path& path) {
-        std::erase_if(entries_, [&](const CachedPreview& entry) {
-            return !entry.request.archive && samePath(entry.request.path, path);
-        });
-    }
-
-    void remember(CachedPreview&& entry, bool preload) {
-        forget(entry.request);
-        if (!availableSlots_) return;
-        if (entries_.size() == availableSlots_) entries_.erase(entries_.begin());
-        if (preload) entries_.insert(entries_.begin(), std::move(entry));
-        else entries_.push_back(std::move(entry));
-    }
-
-    void reserveReference(std::uint64_t bytes) {
-        availableSlots_ = bytes > previewByteLimit ? 0 : bytes ? 1 : 2;
-        while (entries_.size() > availableSlots_) entries_.erase(entries_.begin());
-    }
-
-    void releaseNative() {
-        for (auto& entry : entries_) entry.preview.image.ippStillSource.reset();
-    }
-
-    void clearEntries() { entries_.clear(); }
+    [[nodiscard]] bool contains(const DecodeRequest& request) const;
+    [[nodiscard]] std::optional<DecodedPreview> beginValidation(const DecodeRequest& request);
+    [[nodiscard]] std::optional<PreviewTexture> finishValidation(const DecodeRequest& request, bool reused);
+    void forget(const DecodeRequest& request);
+    void forgetFile(const std::filesystem::path& path);
+    void remember(DecodeRequest request, DecodedPreview preview, std::optional<PreviewTexture> texture, bool preload);
+    void reserveReference(std::uint64_t bytes);
+    void releaseNative();
+    void clearEntries();
+    void resetCollection() { validating_.reset(); clearEntries(); }
 
     [[nodiscard]] bool preloading() const { return preloading_.has_value(); }
     [[nodiscard]] bool preloadingFile(const std::filesystem::path& path) const {
@@ -111,16 +80,18 @@ public:
     void cancelAll(Worker& worker) {
         worker.cancel();
         preloading_.reset();
-        clearEntries();
+        resetCollection();
         displayed.reset();
         displayedRequest = {};
-        loadingTexture.reset();
     }
 
 private:
     size_t availableSlots_{2};
     std::optional<DecodeRequest> preloading_;
-    std::vector<CachedPreview> entries_;
+    struct Entry;
+    [[nodiscard]] std::shared_ptr<Entry> find(const DecodeRequest& request) const;
+    std::vector<std::shared_ptr<Entry>> entries_;
+    std::shared_ptr<Entry> validating_;
 };
 
 } // namespace ippview

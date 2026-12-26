@@ -507,15 +507,23 @@ bool visitArchivePrefixes(const ArchiveImage& first, const std::atomic<std::uint
     if (!first || !archiveUnchanged(*first.archive)) return false;
     const auto& archive = *first.archive;
     const bool zip = zipPath(archive.path);
-    if (!zip && !archive.nativeArchiveSession && !archive.encryptedSevenZip)
-        return visitStreamPrefixes(first, latest, generation, visit);
-
-    // Visit a solid stream in physical order even when the user reads backwards.
+    // Oversized pages keep their place, but never request a payload from any reader.
     std::vector<size_t> sequence;
-    for (size_t i = 0; i < archive.images.size(); ++i)
-        if (isWebtoonPath(archiveSaveName(archive.images[i].name))) sequence.push_back(i);
-    if (!zip) std::ranges::sort(sequence, {}, [&](size_t i) { return archive.images[i].position; });
     auto entry = first;
+    for (size_t i = 0; i < archive.images.size(); ++i) {
+        if (latest.load(std::memory_order_relaxed) != generation) return false;
+        const auto& item = archive.images[i];
+        if (!isWebtoonPath(archiveSaveName(item.name))) continue;
+        if (item.size > archiveEntryLimit) {
+            entry.index = i;
+            visit(entry, {{}, ArchiveStatus::TooLarge});
+        } else sequence.push_back(i);
+    }
+    if (sequence.empty()) return archiveUnchanged(archive);
+    // A solid stream must follow physical order even when the user reads backwards.
+    if (!zip) std::ranges::sort(sequence, {}, [&](size_t i) { return archive.images[i].position; });
+    if (!zip && !archive.nativeArchiveSession && !archive.encryptedSevenZip)
+        return visitStreamPrefixes(first, sequence, latest, generation, visit);
     for (auto index : sequence) {
         if (latest.load(std::memory_order_relaxed) != generation) return false;
         entry.index = index;

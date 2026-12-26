@@ -37,8 +37,7 @@ void App::beginWebtoon(bool automatic) {
     cancelQueuedBrowse();
     KillTimer(window, preloadTimer);
     cancelPreload();
-    if (pngCache_) pngCache_->cancel();
-    pngCacheStarted_ = false;
+    cancelPngCache();
     clearDetail(true);
     hideFirstFrame();
     browseFeedback_.clear();
@@ -110,6 +109,7 @@ void App::applyWebtoonLayout() {
         return;
     }
     restoreChapterProgress();
+    if (prefs_.readingTools == ReadingToolsMode::Timed) readingDirectAt_ = GetTickCount64();
     refresh();
 }
 
@@ -156,8 +156,8 @@ void App::syncWebtoonPosition() {
         webtoonTitle_ = title;
         SetWindowTextW(window, (title + L" — " + tr(viewerTitle)).c_str());
         InvalidateRect(window, nullptr, FALSE);
-        InvalidateRect(outsideTitle_, nullptr, FALSE);
-        InvalidateRect(insideTitle_, nullptr, FALSE);
+        syncBorderlessText();
+        if (borderless_ && webtoon_->ready() && GetActiveWindow() == window) revealBorderlessTitle();
         invalidateBar();
     }
     for (const auto& [id, side] : {std::pair{Previous, 0u}, std::pair{Next, 1u}}) {
@@ -204,6 +204,8 @@ void App::beginReading(Point image) {
         beforeReading_ = view_;
         view_.setMode(ZoomMode::Reading, canvasSize(), image);
         chooseReadingWidth(prefs_.readingWidth);
+        if (prefs_.readingTools == ReadingToolsMode::Timed) readingDirectAt_ = GetTickCount64();
+        if (borderless_) revealBorderlessTitle();
         if (cachedPngSource_) hideFirstFrame();
     }
     layoutReadingHint();

@@ -49,8 +49,9 @@ struct IppViewStreamImage {
     int jpeg_thumbnail;
     int jpeg_progressive;
     unsigned jpeg_full_limit;
-    int (*jpeg_lock_large)(void*);
-    void* (*jpeg_open_store)(void*, uint64_t bytes);
+    // The caller owns both the decode lock and the delete-on-close scratch file.
+    int (*lock_large)(void*);
+    void* (*open_scratch)(void*, uint64_t bytes);
     int (*jpeg_start_cmyk)(void*, const uint8_t*, unsigned);
     int (*jpeg_convert_cmyk)(void*, uint8_t*, unsigned, int, int);
     struct IppViewJpegTiming* jpeg_timing;

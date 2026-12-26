@@ -260,7 +260,8 @@ bool readRecord(const DiskCacheOptions& options, const DiskCacheKey& key, PixelB
         (!photoshop && record.decoder >= static_cast<unsigned>(RegionDecoder::Memory) &&
          (record.decoder != static_cast<unsigned>(RegionDecoder::Rows) || record.raw ||
           !sameImageExtension(L".jxl", key.source.extension().native()))) ||
-        record.raw > static_cast<unsigned>(RawSource::Unverified) || record.imageFlags > 255 ||
+        record.raw > static_cast<unsigned>(RawSource::Unverified) || record.imageFlags > 511 ||
+        ((record.imageFlags & 256) && record.decoder != static_cast<unsigned>(RegionDecoder::Jpeg)) ||
         record.photoshop > static_cast<unsigned>(PhotoshopSource::Thumbnail) ||
         (record.photoshop && (record.raw || !record.documentWidth || !record.documentHeight)) ||
         record.animation > static_cast<unsigned>(AnimationFormat::Ani) || record.animationFrames > 1 ||
@@ -312,6 +313,7 @@ bool readRecord(const DiskCacheOptions& options, const DiskCacheKey& key, PixelB
         image->toneMapped = (record.imageFlags & 32) != 0;
         image->scaledOnly = (record.imageFlags & 64) != 0;
         image->gainMapPending = (record.imageFlags & 128) != 0;
+        image->progressiveJpeg = (record.imageFlags & 256) != 0;
         image->backend = record.backend;
 #ifdef IPPVIEW_IPPSTILL
         if (image->backend == L"IppStill" || image->ippStillSingleFrame()) {
@@ -361,7 +363,7 @@ bool fillRecord(Record& record, const DiskCacheWrite& request) {
         record.animationFirstDelay = image->animationFirstDelay;
         record.imageFlags = static_cast<unsigned>(image->alpha) | (image->colorManaged << 1) | (image->hasEmbeddedIcc << 2) |
             (image->quarterJpegPreview << 3) | (image->decodedColor << 4) | (image->toneMapped << 5) |
-            (image->scaledOnly << 6) | (image->gainMapPending << 7);
+            (image->scaledOnly << 6) | (image->gainMapPending << 7) | (image->progressiveJpeg << 8);
         std::ranges::copy(image->backend, record.backend);
     }
     if (const auto& linear = pixels.linear) {
@@ -394,9 +396,12 @@ std::optional<DiskCacheKey> diskPreviewKey(const DecodeRequest& r) {
     // Older HEIF previews can be SDR-only even for advanced colour requests, or show a sequence cover.
     if (sameImageExtension(L".heic", extension.native())) previewKind = 3;
 #endif
+    // Old JPEG previews did not record scan type. Give only JPEG previews new
+    // keys so reopening an existing cache cannot bypass progressive scheduling.
+    if (sameImageExtension(L".jpg", extension.native()))
+        previewKind = !r.advancedColor ? 14 : r.deferGainMap ? 15 : 16;
     // Never reuse a deferred base image for a request that needs its HDR plane.
-    if (r.advancedColor && (sameImageExtension(L".jpg", extension.native()) || previewKind == 3 ||
-                            sameImageExtension(L".avif", extension.native())))
+    else if (r.advancedColor && (previewKind == 3 || sameImageExtension(L".avif", extension.native())))
         previewKind = r.deferGainMap ? 9 : 7;
     else if (r.advancedColor && previewKind == 6) previewKind = 10;
     if (sameImageExtension(L".psd", extension.native()) || sameImageExtension(L".psb", extension.native()))

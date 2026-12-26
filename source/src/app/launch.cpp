@@ -29,6 +29,11 @@ LaunchOptions parseLaunchOptions(std::span<const wchar_t* const> arguments) {
         else if (key == L"--probe-archive-index")
             result.validProbe &= parseProbeIndex(value, result.probe.archiveIndex);
         else if (key == L"--probe-export") result.probe.exportPath = value;
+        else if (key == L"--probe-turns")
+            result.validProbe &= parseProbeIndex(value, result.probe.turns) && result.probe.turns < 4;
+        else if (argument == L"--probe-flip-x") result.probe.flipX = true;
+        else if (argument == L"--probe-flip-y") result.probe.flipY = true;
+        else if (argument == L"--probe-warm-rows") result.probe.warmRows = true;
         else if (key == L"--smoke") result.smoke.report = value;
         else if (argument == L"--warp") result.graphics = GraphicsPreference::Warp;
         else if (argument == L"--legacy-chrome") result.legacyChrome = true;

@@ -71,6 +71,9 @@ void App::checkSmoke() {
         MapWindowPoints(canvas, window, &canvasOrigin, 1);
         const auto source = current_.u8string();
         if (smoke_.hold) {
+            if (settings_) settings_->writeDiagnostics(report);
+            fprintf(report, "progressiveJpeg=%d\njpegDetailRequests=%llu\n", image_.progressiveJpeg,
+                    static_cast<unsigned long long>(smokeJpegDetailRequests_));
             fprintf(report, "readingFrames=%u\nreadingCovered=%u\nreadingRequests=%u\nreadingDecodeMs=%.2f\n",
                     smokeReadingFrames_, smokeReadingCovered_, smokeReadingRequests_, smokeReadingDecodeMs_);
             fprintf(report, "collectionIndex=%zu\ncollectionCount=%zu\nthumbnailIndex=%zu\nanimationIndex=%u\n",

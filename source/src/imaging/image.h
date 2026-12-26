@@ -43,6 +43,7 @@ enum class PhotoshopSource { None, Composite, Layers, Thumbnail };
 enum class PixelAlpha { Premultiplied, Straight };
 class PngRowCache;
 class NativeRows;
+struct JxlTimeline;
 struct LinearPixels;
 namespace heif_view { class BgraSource; }
 struct HeifGainMap;
@@ -105,10 +106,12 @@ struct Image {
     unsigned animationFrames{};
     unsigned animationFirstDelay{};
     AnimationFormat animation{};
+    std::shared_ptr<const JxlTimeline> jxlTimeline;
     bool alpha{};
     bool colorManaged{};
     bool hasEmbeddedIcc{};
     bool quarterJpegPreview{};
+    bool progressiveJpeg{};
     bool scaledOnly{};
     RegionDecoder regionDecoder{};
     unsigned exifOrientation{1};

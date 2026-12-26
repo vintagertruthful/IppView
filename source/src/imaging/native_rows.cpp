@@ -4,6 +4,7 @@
 #include "win_handle.h"
 
 #include <objbase.h>
+#include <cstring>
 
 namespace ippview {
 
@@ -69,12 +70,17 @@ public:
         return WriteFile(file_.get(), buffer.data(), bytes, &written, nullptr) && written == bytes;
     }
 
-    PixelBuffer read(ImageRegion r, PixelAlpha alpha) const {
+    PixelBuffer read(ImageRegion r, PixelAlpha alpha, const auto& stopped) const {
         PixelBuffer pixels{r.width, r.height};
         pixels.bgra.resize(size_t{r.width} * r.height * 4);
         const DWORD stride = r.width * 4;
         const DWORD batch = r.width == width ? r.height : 1;
-        for (unsigned y = 0; y < r.height; y += batch) {
+        // A sideways PNG band spans all source rows but only a few columns.
+        // Read just those columns from bounded views of the completed row file.
+        const bool columns = jxl_ && alpha == PixelAlpha::Straight && r.height == height && r.width < width;
+        const bool copied = columns && readColumns(r, pixels.bgra.data(), stopped);
+        for (unsigned y = 0; !copied && y < r.height; y += batch) {
+            if (stopped()) return {};
             const auto offset = (std::uint64_t{r.y + y} * width + r.x) * 4;
             OVERLAPPED pos{};
             pos.Offset = static_cast<DWORD>(offset);
@@ -102,6 +108,50 @@ public:
 
     const unsigned width, height;
 private:
+    // A valid mapping can still fault on a disk read. Handle only that view's
+    // read failures so the caller can retry using the ordinary file path.
+    static int pageReadFailure(const EXCEPTION_RECORD& fault, const std::uint8_t* view, size_t length) noexcept {
+        if (fault.ExceptionCode == EXCEPTION_IN_PAGE_ERROR && fault.NumberParameters >= 2 &&
+            fault.ExceptionInformation[0] == 0 &&
+            fault.ExceptionInformation[1] - reinterpret_cast<ULONG_PTR>(view) < length)
+            return EXCEPTION_EXECUTE_HANDLER;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    static bool copyColumns(std::uint8_t* output, const std::uint8_t* view,
+                            size_t pitch, size_t stride, unsigned count) noexcept {
+        __try {
+            for (unsigned i = 0; i < count; ++i)
+                std::memcpy(output + i * stride, view + i * pitch, stride);
+            return true;
+        } __except (pageReadFailure(*GetExceptionInformation()->ExceptionRecord, view, (count - 1) * pitch + stride)) {
+            return false;
+        }
+    }
+
+    bool readColumns(ImageRegion r, std::uint8_t* output, const auto& stopped) const {
+        auto section = takeHandle(CreateFileMappingW(file_.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+        if (!section) return false;
+        SYSTEM_INFO system{};
+        GetSystemInfo(&system);
+        const size_t pitch = size_t{width} * 4, stride = size_t{r.width} * 4;
+        const unsigned batch = std::max(1u, static_cast<unsigned>((8u << 20) / pitch));
+        for (unsigned y = 0; y < height; y += batch) {
+            if (stopped()) return false;
+            const unsigned count = std::min(batch, height - y);
+            const auto offset = y * pitch + r.x * 4;
+            const auto skip = offset % system.dwAllocationGranularity;
+            const auto length = skip + (count - 1) * pitch + stride;
+            const auto* view = static_cast<const std::uint8_t*>(
+                MapViewOfFile(section.get(), FILE_MAP_READ, 0, static_cast<DWORD>(offset - skip), length));
+            if (!view) return false;
+            const bool copied = copyColumns(output + y * stride, view + skip, pitch, stride, count);
+            UnmapViewOfFile(view);
+            if (!copied) return false;
+        }
+        return true;
+    }
+
 #ifdef IPPVIEW_JXL
     friend HANDLE beginJxlCache(const NativeRows&) noexcept;
     friend void finishJxlCache(const NativeRows&, bool, std::vector<std::uint8_t>);
@@ -175,7 +225,7 @@ PixelBuffer readNativeRegion(const RegionRequest& request, const std::atomic<std
         !source->prepare(request, latest)) return {};
     PixelBuffer pixels{w, h};
     if (native) {
-        pixels = source->read(r, alpha);
+        pixels = source->read(r, alpha, stopped);
     } else {
         pixels.bgra.resize(size_t{w} * h * 4);
         TiffAreaFilter<true> filter(r.width, r.height, w, h);
@@ -186,7 +236,7 @@ PixelBuffer readNativeRegion(const RegionRequest& request, const std::atomic<std
             for (unsigned y = filter.sourceTop(); y < filter.sourceBottom(); y += batch) {
                 const unsigned n = std::min(batch, filter.sourceBottom() - y);
                 if (stopped()) return {};
-                auto band = source->read({r.x, r.y + y, r.width, n}, PixelAlpha::Premultiplied);
+                auto band = source->read({r.x, r.y + y, r.width, n}, PixelAlpha::Premultiplied, stopped);
                 if (band.bgra.empty()) return {};
                 for (unsigned i = 0; i < n; ++i) filter.addRow<4>(y + i, band.bgra.data() + size_t{i} * r.width * 4);
             }

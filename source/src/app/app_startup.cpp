@@ -170,17 +170,20 @@ bool App::init(HINSTANCE instance, bool diagnostics) {
     canvasPaste_ = createAction(canvas, PastePicture, L"从剪贴板打开");
     canvasLocate_ = createAction(canvas, FileLocation, L"在资源管理器中定位");
     canvasRead_ = createAction(canvas, LongImageReading, L"长图阅读");
-    readingButtons_ = {createAction(canvas, ReadingWidthMenu, L"阅读宽度"),
-                       createAction(canvas, ReadingLock, L"锁定当前宽度"),
-                       createAction(canvas, ReadingExit, L"退出长图阅读")};
+    readingButtons_ = {
+        .width = createAction(canvas, ReadingWidthMenu, L"阅读宽度"),
+        .lock = createAction(canvas, ReadingLock, L"锁定当前宽度"),
+        .borderless = createAction(canvas, Borderless, L"无边框模式"),
+        .exit = createAction(canvas, ReadingExit, L"退出长图阅读"),
+    };
     visionButtons_ = {createAction(canvas, ScanQr, L"扫描二维码"),
                       createAction(canvas, RecognizeText, L"识别图中文字"),
                       createAction(canvas, PlayLivePhoto, L"LIVE（测试）")};
     folderSortButton_ = createAction(canvas, FolderSortMenu, L"文件夹排序");
     hdrButton_ = createAction(canvas, ToggleHdr, L"HDR");
-    if (!hdrButton_ || !folderSortButton_ || std::ranges::find(readingButtons_, HWND{}) != readingButtons_.end() ||
-        std::ranges::find(visionButtons_, HWND{}) != visionButtons_.end()) return false;
-    if (!overflowBottom_ || !overflowAlbum_ || !canvasOpen_ || !canvasPaste_ || !canvasLocate_ || !canvasRead_) return false;
+    const auto tools = readingTools();
+    if (std::ranges::find(tools, HWND{}) != tools.end()) return false;
+    if (!overflowBottom_ || !overflowAlbum_ || !canvasOpen_ || !canvasPaste_ || !canvasLocate_) return false;
     outsideTitle_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, borderlessTitleClass, nullptr,
                                     WS_POPUP | WS_CLIPCHILDREN, 0, 0, 1, 1, window, nullptr, instance, this);
     insideTitle_ = CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_LAYERED, borderlessTitleClass, nullptr,
@@ -443,7 +446,7 @@ void App::shutdown() {
     sourceRevisionWorker_.reset();
     webtoon_.reset();
     handoff_.clearWaiting();
-    previewCache_.clearEntries();
+    previewCache_.resetCollection();
     if (renderer_) renderer_->clearDetail();
     const auto finalGpuBytes = renderer_ ? renderer_->detailTextureBytes() : 0;
     renderer_.reset();

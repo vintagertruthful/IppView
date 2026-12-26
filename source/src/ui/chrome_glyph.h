@@ -8,7 +8,7 @@ namespace ippview {
 
 enum class Glyph { Previous, Next, Minus, Plus, Fit, RotateLeft, RotateRight, Settings, Close,
                    StepBack, StepNext, Pause, SaveFrame, OpenFile, Pin, Pinned, Maximize, Restore, Thumbnails, Menu,
-                   Delete, Print, Share, Play, Info, Fullscreen, FlipHorizontal, FlipVertical,
+                   Delete, Print, Share, Play, Info, Fullscreen, Borderless, FlipHorizontal, FlipVertical,
                    Palette, Document, Picture, Performance, Keyboard, Adjustments,
                    Rectangle, Ellipse, Arrow, Pen, Mosaic, Text, Crop, Undo, Redo, Copy, Save, Eraser,
                    Overflow, Search, EmptyPicture, Check, Radio, Clipboard, Theme, Navigator, Warning, Stop,

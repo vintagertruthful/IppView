@@ -15,6 +15,13 @@
 #include <thread>
 
 namespace ippview {
+
+struct JxlTimeline {
+    unsigned width{}, height{}, frames{};
+    bool autoExif{};
+    std::optional<FileRevision> revision;
+};
+
 namespace {
 
 // A separate allocator is used only for the oversize still-image pass.
@@ -126,7 +133,7 @@ public:
         while (valid_ && !cancelled()) {
             const auto status = JxlDecoderProcessInput(get());
             if (status != JXL_DEC_NEED_MORE_INPUT) return status;
-            if (eof_) break;
+            if (eof_ || cancelled()) break;
             const size_t tail = JxlDecoderReleaseInput(get());
             if (tail > available_ || tail >= input_.size()) break;
             std::memmove(input_.data(), input_.data() + available_ - tail, tail);
@@ -423,13 +430,13 @@ bool readLargeJxl(const DecodeRequest& request, const std::atomic<std::uint64_t>
     return false;
 }
 
-struct JxlTimeline {
-    unsigned width{}, height{}, frames{};
-};
+std::atomic<unsigned> timelineScans{};
 
-JxlTimeline readTimeline(const DecodeRequest& request, const auto& cancelled) {
+JxlTimeline readTimeline(const DecodeRequest& request, const std::optional<FileRevision>& revision,
+                         const auto& cancelled) {
+    ++timelineScans;
     JxlStream stream(request, JXL_DEC_BASIC_INFO | JXL_DEC_FRAME);
-    JxlTimeline result{};
+    JxlTimeline result{.autoExif = request.autoExif, .revision = revision};
     while (!cancelled()) {
         switch (stream.process(cancelled)) {
         case JXL_DEC_BASIC_INFO: {
@@ -455,8 +462,22 @@ class JxlFrames {
 public:
     explicit JxlFrames(const DecodeRequest& request)
         : stream_(request, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE) {}
-    bool read(const DecodeRequest& request, const auto& cancelled, Image& image, bool copyPixels = true);
+    bool read(const DecodeRequest& request, const auto& cancelled, Image& image, bool copyPixels = true,
+              std::optional<PixelAlpha> full = {});
     const JxlBasicInfo& info() const { return info_; }
+    bool storeRows(HANDLE file, const auto& cancelled, std::vector<std::uint8_t>* profile) {
+        if (info_.have_animation || pixels_.size() != std::uint64_t{info_.xsize} * info_.ysize * 4) return false;
+        constexpr size_t batch = 4u << 20;
+        for (size_t offset = 0; offset < pixels_.size(); offset += batch) {
+            const auto bytes = static_cast<DWORD>(std::min(batch, pixels_.size() - offset));
+            DWORD written{};
+            if (cancelled() || !WriteFile(file, pixels_.data() + offset, bytes, &written, nullptr) || written != bytes)
+                return false;
+        }
+        if (profile) *profile = std::move(icc_);
+        return true;
+    }
+
     unsigned delayMs() const {
         if (!info_.animation.tps_numerator) return 100;
         return static_cast<unsigned>(std::clamp(std::round(
@@ -473,7 +494,8 @@ private:
     std::unique_ptr<SdrColorTransform> color_;
 };
 
-bool JxlFrames::read(const DecodeRequest& request, const auto& cancelled, Image& image, bool copyPixels) {
+bool JxlFrames::read(const DecodeRequest& request, const auto& cancelled, Image& image, bool copyPixels,
+                     std::optional<PixelAlpha> full) {
     auto* jxl = stream_.get();
     auto& info = info_;
     auto& rgba = rgba_;
@@ -485,7 +507,8 @@ bool JxlFrames::read(const DecodeRequest& request, const auto& cancelled, Image&
         switch (stream_.process(cancelled)) {
         case JXL_DEC_BASIC_INFO:
             if (JxlDecoderGetBasicInfo(jxl, &info) != JXL_DEC_SUCCESS ||
-                !info.xsize || !info.ysize || static_cast<std::uint64_t>(info.xsize) * info.ysize > extendedPixelLimit) return false;
+                !info.xsize || !info.ysize || (full && info.have_animation) ||
+                std::uint64_t{info.xsize} * info.ysize > (full ? fullPictureByteLimit / 4 : extendedPixelLimit)) return false;
             break;
         case JXL_DEC_FRAME: {
             JxlFrameHeader frame{};
@@ -527,7 +550,9 @@ bool JxlFrames::read(const DecodeRequest& request, const auto& cancelled, Image&
                 rgba.data_type = JXL_TYPE_UINT16;
                 break;
             }
-            if (!info.uses_original_profile) JxlDecoderSetPreferredColorProfile(jxl, &srgb);
+            // Partial animation frames must blend in their original color space.
+            // Convert the composited canvas using its actual data profile below.
+            if (!info.have_animation && !info.uses_original_profile) JxlDecoderSetPreferredColorProfile(jxl, &srgb);
             size_t size{};
             if (JxlDecoderGetICCProfileSize(jxl, JXL_COLOR_PROFILE_TARGET_DATA, &size) == JXL_DEC_SUCCESS &&
                 size && size <= 4 * 1024 * 1024 && info.num_color_channels != 1) {
@@ -564,7 +589,7 @@ bool JxlFrames::read(const DecodeRequest& request, const auto& cancelled, Image&
                     ((color->hdrTransfer() == 16 && info.intensity_target == 10000) ||
                      (color->hdrTransfer() == 18 && info.intensity_target == 1000));
                 image.hdrScaleUnknown = color->hdr() && !standardHdr;
-                linear = makeLinearPreview(info.xsize, info.ysize, 1, request, color->hdr(),
+                if (!full) linear = makeLinearPreview(info.xsize, info.ysize, 1, request, color->hdr(),
                     [&](unsigned x, unsigned y) {
                         const auto* p = highPrecision.data() + (static_cast<size_t>(y) * info.xsize + x) * 4;
                         return nativeCicp(*color, p[0], p[1], p[2], p[3], 65535);
@@ -581,7 +606,7 @@ bool JxlFrames::read(const DecodeRequest& request, const auto& cancelled, Image&
             image.alpha = info.alpha_bits != 0;
             image.backend = L"libjxl";
             if (!copyExternalPixels({pixels.data(), info.xsize, info.ysize, info.xsize * 4,
-                                      GUID_WICPixelFormat32bppRGBA, icc}, request, image)) return false;
+                                       GUID_WICPixelFormat32bppRGBA, icc}, request, image, full)) return false;
             if (linear) image.preview.linear = std::move(linear);
             image.toneMapped = color && color->hdr();
             image.colorManaged |= color != nullptr;
@@ -595,7 +620,8 @@ bool JxlFrames::read(const DecodeRequest& request, const auto& cancelled, Image&
 
 class JxlAnimation final : public AnimationDecoder {
 public:
-    JxlAnimation(DecodeRequest decode, JxlTimeline timeline) : request_(std::move(decode)) {
+    JxlAnimation(DecodeRequest decode, const JxlTimeline& timeline)
+        : request_(std::move(decode)), revision_(timeline.revision) {
         width = timeline.width;
         height = timeline.height;
         frameCount = timeline.frames;
@@ -611,12 +637,19 @@ public:
     }
 
     AnimationFrame next(bool copyPixels) override {
+        return decodeAt(index_, copyPixels, {});
+    }
+
+    AnimationFrame decodeAt(unsigned, bool copyPixels, const std::function<bool()>& stop) override {
+        const auto cancelled = [&] { return stop && stop(); };
+        if (cancelled()) return {};
         if (!frames_ || index_ == frameCount) {
+            if (revision_ && fileRevision(request_.path) != revision_) return {};
             frames_ = std::make_unique<JxlFrames>(request_);
             index_ = 0;
         }
         Image image;
-        if (!frames_->read(request_, [] { return false; }, image, copyPixels)) return {};
+        if (!frames_->read(request_, cancelled, image, copyPixels) || cancelled()) return {};
         ++index_;
         return {std::move(image.preview), frames_->delayMs(), image.alpha, image.colorManaged,
                 0, image.hasEmbeddedIcc, image.toneMapped};
@@ -624,23 +657,48 @@ public:
 
 private:
     DecodeRequest request_;
+    std::optional<FileRevision> revision_;
     std::unique_ptr<JxlFrames> frames_;
     unsigned index_{};
 };
 } // namespace
 
+unsigned jxlTimelineScans() { return timelineScans.load(); }
+
 bool storeJxlRows(const RegionRequest& region, const std::atomic<std::uint64_t>& latest,
                   bool autoExif, HANDLE file, std::vector<std::uint8_t>& profile) {
+    if (!prepareExtendedCodecs()) return false;
     DecodeRequest request{region.path};
     request.autoExif = autoExif;
     request.embeddedIcc = region.embeddedIcc;
     request.generation = region.generation;
     Image image;
     image.fileBytes = region.fileBytes;
+    // Ordinary modular images can require more decoder scratch than a large
+    // VarDCT still. Use the same bounded canvas as preview, without a WIC copy.
+    if (std::uint64_t{region.width} * region.height <= extendedPixelLimit) {
+        const auto cancelled = [&] { return latest.load(std::memory_order_relaxed) != region.generation; };
+        auto frames = std::make_unique<JxlFrames>(request);
+        return frames->read(request, cancelled, image, false) && frames->info().xsize == region.width &&
+               frames->info().ysize == region.height &&
+               frames->storeRows(file, cancelled, request.embeddedIcc ? &profile : nullptr);
+    }
     JxlBasicInfo expected{};
     expected.xsize = region.width;
     expected.ysize = region.height;
     return readLargeJxl(request, latest, expected, image, file, &profile);
+}
+
+PixelBuffer readJxlPicture(const DecodeRequest& request, const std::atomic<std::uint64_t>& latest, PixelAlpha alpha) {
+    const auto cancelled = [&] { return latest.load(std::memory_order_relaxed) != request.generation; };
+    const auto revision = fileRevision(request.path);
+    if (!revision || !revision->bytes || revision->bytes > extendedFileLimit || cancelled() || !prepareExtendedCodecs())
+        return {};
+    Image image;
+    auto frames = std::make_unique<JxlFrames>(request);
+    if (!frames->read(request, cancelled, image, true, alpha) || cancelled() || fileRevision(request.path) != revision)
+        return {};
+    return std::move(image.preview);
 }
 
 bool readJxlPreview(const DecodeRequest& request, const std::atomic<std::uint64_t>& latest, DecodeResult& result) {
@@ -648,13 +706,13 @@ bool readJxlPreview(const DecodeRequest& request, const std::atomic<std::uint64_
     if (image.fileBytes > extendedFileLimit) result.error = L"此 JPEG XL 文件超过读取大小上限。";
     if (!image.fileBytes || !result.error.empty()) return false;
     const auto cancelled = [&] { return latest.load(std::memory_order_relaxed) != request.generation; };
+    const auto revision = request.archive ? std::nullopt : fileRevision(request.path);
     auto frames = std::make_unique<JxlFrames>(request);
     if (!frames->read(request, cancelled, image)) {
         const auto& info = frames->info();
         if (!cancelled() && static_cast<std::uint64_t>(info.xsize) * info.ysize > extendedPixelLimit) {
             const auto header = info;
             frames.reset();
-            const auto revision = request.archive ? std::nullopt : fileRevision(request.path);
             if (revision && !request.speculative)
                 image.nativeRows = makeJxlRows(header.xsize, header.ysize, request.autoExif, *revision);
             if (readLargeJxl(request, latest, header, image) &&
@@ -668,24 +726,36 @@ bool readJxlPreview(const DecodeRequest& request, const std::atomic<std::uint64_
     if (frames->info().have_animation && image.fileBytes <= animationFileLimit) {
         const unsigned delay = frames->delayMs();
         frames.reset();
-        const auto timeline = readTimeline(request, cancelled);
+        const auto timeline = readTimeline(request, revision, cancelled);
+        if (cancelled() || (revision && fileRevision(request.path) != revision)) {
+            image.preview = {};
+            return false;
+        }
         if (timeline.frames > 1) {
             image.animation = AnimationFormat::Jxl;
             image.animationFrames = timeline.frames;
             image.animationFirstDelay = delay;
+            if (revision) image.jxlTimeline = std::make_shared<JxlTimeline>(timeline);
         }
     }
     return !cancelled();
 }
 
-std::unique_ptr<AnimationDecoder> openJxlAnimation(const AnimationRequest& request) {
+std::unique_ptr<AnimationDecoder> openJxlAnimation(const AnimationRequest& request,
+                                                   const std::function<bool()>& cancelled) {
     if (!request.fileBytes || request.fileBytes > animationFileLimit || !prepareExtendedCodecs()) return {};
     DecodeRequest decode{request.path, request.width, request.height};
     decode.autoExif = request.autoExif;
     decode.embeddedIcc = request.embeddedIcc;
     decode.advancedColor = request.advancedColor;
-    const auto timeline = readTimeline(decode, [] { return false; });
-    if (timeline.frames < 2) return {};
+    const auto revision = fileRevision(request.path);
+    if (request.jxlTimeline) {
+        const auto& timeline = *request.jxlTimeline;
+        if (timeline.autoExif != request.autoExif || timeline.revision != revision) return {};
+        return std::make_unique<JxlAnimation>(std::move(decode), timeline);
+    }
+    const auto timeline = readTimeline(decode, revision, cancelled);
+    if (timeline.frames < 2 || cancelled()) return {};
     return std::make_unique<JxlAnimation>(std::move(decode), timeline);
 }
 

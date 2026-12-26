@@ -2,8 +2,10 @@
 #include "chrome_glyph.h"
 #include "image_actions.h"
 #include "localization.h"
+#include "vision.h"
 
 #include <commctrl.h>
+#include <uxtheme.h>
 #include <array>
 #include <utility>
 
@@ -20,11 +22,17 @@ HWND control(HWND parent, const wchar_t* type, const wchar_t* text, DWORD style,
 
 OcrSidePane::~OcrSidePane() { destroy(); }
 
-void OcrSidePane::show(std::wstring text) {
-    text_ = std::move(text);
+void OcrSidePane::show(std::span<const VisionItem> words) {
+    text_ = visionText(words);
+    joined_.clear();
+    if (std::ranges::any_of(words, &VisionItem::continuesPrevious)) joined_ = visionText(words, true);
+    refreshText();
+}
+
+void OcrSidePane::refreshText() {
     copied_ = false;
     if (!edit_) return;
-    SetWindowTextW(edit_, text_.c_str());
+    SetWindowTextW(edit_, displayedText().c_str());
     SendMessageW(edit_, EM_SETSEL, 0, 0);
     SetWindowTextW(copy_, tr(L"复制全部"));
     KillTimer(window_, copiedTimer);
@@ -33,6 +41,8 @@ void OcrSidePane::show(std::wstring text) {
 bool OcrSidePane::hide() {
     if (!active()) return false;
     text_.clear();
+    joined_.clear();
+    joinLines_ = false;
     if (edit_) SetWindowTextW(edit_, L"");
     destroy();
     return true;
@@ -54,7 +64,7 @@ void OcrSidePane::destroy() {
 void OcrSidePane::layout(HWND owner, RECT box, bool floating, UINT closeMessage, UINT dpi, HFONT body, HFONT heading,
                        bool dark, bool highContrast) {
     if (!active()) return;
-    if (IsRectEmpty(&box) || IsIconic(owner) || !IsWindowVisible(owner)) {
+    if (IsRectEmpty(&box)) {
         if (window_) ShowWindow(window_, SW_HIDE);
         return;
     }
@@ -91,6 +101,8 @@ void OcrSidePane::layout(HWND owner, RECT box, bool floating, UINT closeMessage,
     SetWindowTextW(label_, tr(L"识别文字"));
     SetWindowTextW(copy_, tr(copied_ ? L"已复制" : L"复制全部"));
     SetWindowTextW(close_, tr(L"关闭文字栏"));
+    SetWindowTextW(join_, tr(L"移除换行"));
+    SendMessageW(join_, WM_SETFONT, reinterpret_cast<WPARAM>(body_), TRUE);
     SendMessageW(label_, WM_SETFONT, reinterpret_cast<WPARAM>(heading_), TRUE);
     SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(body_), TRUE);
     SendMessageW(edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(dip(7), dip(7)));
@@ -105,11 +117,13 @@ void OcrSidePane::placeControls() {
     RECT box{};
     GetClientRect(window_, &box);
     const int edge = dip(13), width = std::max(0L, box.right - 2 * edge);
-    const int button = dip(28), header = dip(43), footer = dip(44);
+    const int button = dip(28), header = dip(43), footer = footerHeight(box.right);
     MoveWindow(label_, edge, dip(13), std::max(0, width - button - dip(5)), dip(22), TRUE);
     MoveWindow(close_, std::max(edge, static_cast<int>(box.right) - edge - button), dip(7), button, button, TRUE);
     MoveWindow(edit_, edge, header, width, std::max(0L, box.bottom - header - footer), TRUE);
     const int copyWidth = std::min(width, dip(125));
+    const int joinWidth = footer > dip(44) ? width : width - copyWidth - dip(6);
+    MoveWindow(join_, edge, std::max(0L, box.bottom - footer + dip(8)), joinWidth, button, TRUE);
     MoveWindow(copy_, std::max(edge, static_cast<int>(box.right) - edge - copyWidth),
                std::max(0L, box.bottom - dip(36)), copyWidth, button, TRUE);
 }
@@ -160,12 +174,17 @@ LRESULT OcrSidePane::message(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         background_ = CreateSolidBrush(colors_.chrome);
         paper_ = CreateSolidBrush(colors_.canvas);
         label_ = control(hwnd, L"STATIC", tr(L"识别文字"), SS_ENDELLIPSIS);
-        edit_ = control(hwnd, L"EDIT", text_.c_str(),
+        edit_ = control(hwnd, L"EDIT", displayedText().c_str(),
                         WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_NOHIDESEL, textId);
         close_ = control(hwnd, L"BUTTON", tr(L"关闭文字栏"), WS_TABSTOP | BS_OWNERDRAW, closeId);
+        join_ = control(hwnd, L"BUTTON", tr(L"移除换行"), WS_TABSTOP | BS_AUTOCHECKBOX, joinId);
         copy_ = control(hwnd, L"BUTTON", tr(L"复制全部"), WS_TABSTOP | BS_OWNERDRAW, copyId);
-        if (!label_ || !edit_ || !close_ || !copy_) return -1;
-        if (dark_ && !highContrast_) styleUtilityControls(hwnd, std::array{textId}, {});
+        if (!label_ || !edit_ || !close_ || !join_ || !copy_) return -1;
+        SendMessageW(join_, BM_SETCHECK, joinLines_ ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (dark_ && !highContrast_) {
+            styleUtilityControls(hwnd, std::array{textId}, {});
+            SetWindowTheme(join_, L"", L"");
+        }
         return 0;
     case WM_NCHITTEST:
         if (!floating_) {
@@ -182,7 +201,7 @@ LRESULT OcrSidePane::message(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         GetClientRect(hwnd, &box);
         fillChrome(dc, box, colors_.chrome);
         fillChrome(dc, {0, 0, 1, box.bottom}, colors_.border);
-        const int rule = std::max(0L, box.bottom - dip(43));
+        const int rule = std::max(0L, box.bottom - footerHeight(box.right) + 1);
         fillChrome(dc, {dip(13), rule, box.right - dip(13), rule + 1}, colors_.border);
         EndPaint(hwnd, &paint);
         return 0;
@@ -200,8 +219,13 @@ LRESULT OcrSidePane::message(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             PostMessageW(owner_, closeMessage_, 0, 0);
             return 0;
         }
+        if (LOWORD(wp) == joinId) {
+            joinLines_ = SendMessageW(join_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            refreshText();
+            return 0;
+        }
         if (LOWORD(wp) == copyId) {
-            if (copyText(owner_, text_)) {
+            if (copyText(owner_, displayedText())) {
                 copied_ = true;
                 SetWindowTextW(copy_, tr(L"已复制"));
                 SetTimer(hwnd, copiedTimer, 1200, nullptr);
@@ -221,7 +245,7 @@ LRESULT OcrSidePane::message(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         PostMessageW(owner_, closeMessage_, 0, 0);
         return 0;
     case WM_NCDESTROY:
-        window_ = label_ = edit_ = close_ = copy_ = nullptr;
+        window_ = label_ = edit_ = close_ = join_ = copy_ = nullptr;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         break;
     }

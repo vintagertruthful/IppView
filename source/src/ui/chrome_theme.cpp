@@ -89,17 +89,6 @@ void roundChrome(HDC dc, const RECT& rect, int diameter, COLORREF color, COLORRE
     graphics.FillPath(&brush, &inner);
 }
 
-void drawLoadingRing(HDC dc, const RECT& rect, COLORREF color, float phase, float width) {
-    if (!chromeGraphicsReady() || IsRectEmpty(&rect)) return;
-    gd::Graphics graphics(dc);
-    graphics.SetSmoothingMode(gd::SmoothingModeAntiAlias);
-    gd::Pen pen(chromeColor(color), width);
-    pen.SetStartCap(gd::LineCapRound);
-    pen.SetEndCap(gd::LineCapRound);
-    graphics.DrawArc(&pen, gd::RectF(static_cast<float>(rect.left), static_cast<float>(rect.top),
-        static_cast<float>(rect.right - rect.left), static_cast<float>(rect.bottom - rect.top)), phase, 270.0f);
-}
-
 namespace {
 LRESULT CALLBACK hideNativeButtonFrame(HWND button, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
     if (message == WM_UPDATEUISTATE && LOWORD(wp) == UIS_CLEAR) {

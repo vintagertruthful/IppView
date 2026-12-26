@@ -10,6 +10,7 @@
 #include "image.h"
 #include "ui_font.h"
 #include "vision_dialogs.h"
+#include "window_activation.h"
 #include <commdlg.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -229,7 +230,7 @@ Section sectionOf(const Row& row) {
 constexpr std::array baseRows{
     Row{Page::Advanced, Field::AutoQr, L"自动扫描二维码", L"图片显示后在本机扫描二维码。", true, &Preferences::qrAutoScan},
     Row{Page::Advanced, Field::VisionToolbar, L"显示识图图标", L"在画布右上角显示识图入口。", true, &Preferences::visionToolbar},
-    Row{Page::Advanced, Field::VisionSetup, L"离线 OCR", L"下载或配置 IppOCR，在本机识别图片中的文字。", true},
+    Row{Page::Advanced, Field::VisionSetup, L"离线 OCR", L"配置 IppOCR 和识别语言。韩语等多语言选项需要 v0.2.0。", true},
     Row{Page::Advanced, Field::LivePhotoPlayback, L"实况图播放（测试）", L"打开实况图时自动播放一次，点击右上角 LIVE 可重播。", true, &Preferences::livePhotoPlayback},
     Row{Page::General, Field::Language, L"界面语言", L"选择查看器和设置使用的语言。", true},
     Row{Page::General, Field::SystemDefaults, L"设为 Windows 默认图片查看器", L"在 Windows 设置中选择 IppView，也可以切换回其他应用。", true},
@@ -488,12 +489,16 @@ std::wstring folded(std::wstring_view value) {
 struct SettingsWindow::Impl {
     Preferences& prefs;
     const std::filesystem::path& path;
-    std::function<bool()> changed;
+    std::function<void()> changed;
     std::function<void(UpdateAction, HWND)> updateHandler;
     UpdateView updateView;
     HWND window{}, search{}, reset{}, scrollbar{}, contentFace{};
     HWND widthEdit{};
     ReadingWidth displayedWidth{};
+    Language displayedLanguage{};
+    struct SyncCounts {
+        unsigned callbacks{}, passes{}, layouts{}, actionWrites{}, widthWrites{};
+    } counts;
     HWND returnFocus{}, fallbackFocus{};
     HWND choices{}, choiceList{}, choiceAnchor{};
     Field choiceField{};
@@ -546,20 +551,22 @@ struct SettingsWindow::Impl {
     bool environmentCopied{};
     bool formatsExpanded{};
 
-    Impl(Preferences& preferences, const std::filesystem::path& config, std::function<bool()> callback)
+    Impl(Preferences& preferences, const std::filesystem::path& config, std::function<void()> callback)
         : prefs(preferences), path(config), changed(std::move(callback)) {}
     ~Impl() { if (window) DestroyWindow(window); }
 
     void close() {
         const HWND closing = window;
         const HWND owner = GetWindow(closing, GW_OWNER);
-        const bool restore = GetForegroundWindow() == closing && owner && IsWindowVisible(owner) && !IsIconic(owner);
+        const bool restore = foregroundOrActiveWindow() == closing && owner &&
+                             IsWindowVisible(owner) && IsWindowEnabled(owner) && !IsIconic(owner);
         HWND focus = returnFocus;
         if (!IsWindow(focus) || !IsWindowVisible(focus) || !IsWindowEnabled(focus)) focus = fallbackFocus;
-        // Transfer activation while the settings window still owns the foreground.
+        // Destroying the active window first can leave the viewer without keyboard focus.
         if (restore) SetActiveWindow(owner);
         DestroyWindow(closing);
-        if (restore && GetForegroundWindow() == owner && (focus == owner || IsChild(owner, focus))) SetFocus(focus);
+        if (restore && foregroundOrActiveWindow() == owner && (focus == owner || IsChild(owner, focus)))
+            SetFocus(focus);
     }
 
     int dip(int value) const { return MulDiv(value, dpi, 96); }
@@ -699,8 +706,12 @@ struct SettingsWindow::Impl {
     }
 
     void syncWidthEdit() {
-        if (const auto* input = widthInput())
-            SetWindowTextW(widthEdit, std::to_wstring(prefs.*input->member).c_str());
+        const auto* input = widthInput();
+        if (!input) return;
+        const auto value = std::to_wstring(prefs.*input->member);
+        wchar_t current[18]{};
+        GetWindowTextW(widthEdit, current, static_cast<int>(std::size(current)));
+        if (value != current && SetWindowTextW(widthEdit, value.c_str())) ++counts.widthWrites;
     }
 
     unsigned widthNumber(unsigned maximum) const {
@@ -1166,6 +1177,7 @@ struct SettingsWindow::Impl {
     }
 
     void create() {
+        displayedLanguage = uiLanguage();
         buffered = SUCCEEDED(BufferedPaintInit());
         search = CreateWindowExW(0, WC_EDITW, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
             0, 0, 1, 1, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(searchId)), GetModuleHandleW(nullptr), nullptr);
@@ -1406,6 +1418,7 @@ struct SettingsWindow::Impl {
         if (!search) return;
         const RECT rc = client();
         if (resizing && layoutSize.cx == rc.right && layoutSize.cy == rc.bottom) return;
+        ++counts.layouts;
         endScrollbarDrag(false);
         closeChoices();
         if (!resizing || (hasWrappedRows && layoutSize.cx != rc.right)) measureRows(rc);
@@ -1418,7 +1431,7 @@ struct SettingsWindow::Impl {
                 SetWindowPos(nav[i], nullptr, dip(16), dip(70 + static_cast<int>(i) * 42), dip(162), dip(35),
                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
             }
-            for (size_t i : visible) syncAction(i);
+            syncVisibleActions();
         }
         if (showingFormats()) {
             layoutAssociations(rc);
@@ -1514,20 +1527,41 @@ struct SettingsWindow::Impl {
         }
     }
 
-    void refreshValues() {
-        if (displayedWidth != prefs.readingWidth) {
-            layout();
-            return;
-        }
-        if (GetFocus() != widthEdit) syncWidthEdit();
+    void syncVisibleActions() {
+        ++counts.passes;
         for (const auto index : visible) syncAction(index);
     }
 
     void apply() {
-        const bool failed = saveFailed;
-        saveFailed = !changed();
-        refreshValues();
-        if (failed != saveFailed) {
+        ++counts.callbacks;
+        changed();
+    }
+
+    void refreshLanguage() {
+        displayedLanguage = uiLanguage();
+        SetWindowTextW(window, tr(L"IppView 设置"));
+        SendMessageW(search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr(L"搜索设置")));
+        SetWindowTextW(scrollbar, tr(L"设置滚动条"));
+        SetWindowTextW(reset, tr(L"恢复默认设置"));
+        for (size_t i = 0; i < nav.size(); ++i) SetWindowTextW(nav[i], tr(categories[i].text));
+        for (size_t i = 0; i < associationActions.size(); ++i)
+            if (associationActions[i]) SetWindowTextW(associationActions[i], tr(associationActionLabels[i]));
+        if (query.empty()) filter();
+        else SetWindowTextW(search, L""); // EN_CHANGE rebuilds the filtered rows.
+    }
+
+    void refreshValues(bool saved) {
+        const bool previousFailure = saveFailed;
+        saveFailed = !saved;
+        if (!window) return;
+        // Filtering and layout already synchronize every action on this page.
+        if (displayedLanguage != uiLanguage()) refreshLanguage();
+        else if (displayedWidth != prefs.readingWidth) layout();
+        else {
+            if (GetFocus() != widthEdit) syncWidthEdit();
+            syncVisibleActions();
+        }
+        if (previousFailure != saveFailed) {
             RECT footer = client();
             footer.top = bottom();
             footer.left = left();
@@ -1546,7 +1580,7 @@ struct SettingsWindow::Impl {
         }
         wchar_t old[160]{};
         if (GetWindowTextW(action, old, static_cast<int>(std::size(old))) && label == old) return;
-        SetWindowTextW(action, label.c_str());
+        if (SetWindowTextW(action, label.c_str())) ++counts.actionWrites;
     }
 
     size_t choiceCount() const {
@@ -1633,22 +1667,7 @@ struct SettingsWindow::Impl {
             return;
         }
         switch (field) {
-        case Field::Language: {
-            const auto previous = prefs.language;
-            prefs.language = static_cast<Language>(index);
-            apply();
-            if (previous == prefs.language) return;
-            SetWindowTextW(window, tr(L"IppView 设置"));
-            SendMessageW(search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr(L"搜索设置")));
-            SetWindowTextW(scrollbar, tr(L"设置滚动条"));
-            SetWindowTextW(reset, tr(L"恢复默认设置"));
-            for (size_t i = 0; i < nav.size(); ++i) SetWindowTextW(nav[i], tr(categories[i].text));
-            for (size_t i = 0; i < associationActions.size(); ++i)
-                if (associationActions[i]) SetWindowTextW(associationActions[i], tr(associationActionLabels[i]));
-            if (query.empty()) filter();
-            else SetWindowTextW(search, L"");
-            return;
-        }
+        case Field::Language: prefs.language = static_cast<Language>(index); break;
         case Field::Theme: prefs.theme = static_cast<Theme>(index); break;
         case Field::WheelZoom: prefs.wheelZoomPercent = wheelZoomSteps[index]; break;
         case Field::Overview: prefs.navigator = navigatorOptions[index].mode; break;
@@ -2446,7 +2465,7 @@ struct SettingsWindow::Impl {
     }
 };
 
-SettingsWindow::SettingsWindow(Preferences& preferences, const std::filesystem::path& path, std::function<bool()> changed)
+SettingsWindow::SettingsWindow(Preferences& preferences, const std::filesystem::path& path, std::function<void()> changed)
     : impl_(std::make_unique<Impl>(preferences, path, std::move(changed))) {}
 SettingsWindow::~SettingsWindow() = default;
 
@@ -2456,9 +2475,11 @@ void SettingsWindow::setUpdateHandler(std::function<void(UpdateAction, HWND)> ha
 
 void SettingsWindow::setUpdateView(const UpdateView& view) {
     auto& self = *impl_;
+    if (self.updateView == view) return;
     const auto previous = self.updateView.phase;
     self.updateView = view;
-    if (!self.window || std::ranges::none_of(self.visible, [](size_t i) { return updateField(rows[i].field); })) return;
+    if (!self.window || self.displayedLanguage != uiLanguage()) return;
+    if (std::ranges::none_of(self.visible, [](size_t i) { return updateField(rows[i].field); })) return;
     if (previous == UpdatePhase::Downloading && view.phase == previous) {
         self.syncAction(packageRow);
         self.invalidateContent();
@@ -2534,8 +2555,16 @@ void SettingsWindow::update(bool dark, bool highContrast) {
     impl_->setTheme(dark, highContrast);
 }
 
-void SettingsWindow::refreshValues() {
-    if (impl_->window) impl_->refreshValues();
+void SettingsWindow::refreshValues(bool saved) {
+    impl_->refreshValues(saved);
+}
+
+void SettingsWindow::writeDiagnostics(std::FILE* report) const {
+    const auto& counts = impl_->counts;
+    std::fprintf(report, "settingsCallbacks=%u\nsettingsPasses=%u\nsettingsLayouts=%u\n"
+                        "settingsActionWrites=%u\nsettingsWidthWrites=%u\nsettingsSaveFailed=%d\n",
+                 counts.callbacks, counts.passes, counts.layouts, counts.actionWrites, counts.widthWrites,
+                 static_cast<int>(impl_->saveFailed));
 }
 
 bool SettingsWindow::handle(MSG& message) {
