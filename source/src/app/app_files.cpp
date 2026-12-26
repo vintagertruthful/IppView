@@ -1,4 +1,5 @@
 #include "app.h"
+#include "confirm_removal.h"
 #include "native_rows.h"
 #include "localization.h"
 #include "image_info_window.h"
@@ -787,13 +788,19 @@ void App::removePicture() {
     const auto source = current_;
     const std::wstring name = source.filename().native();
     const bool permanent = prefs_.permanentDelete;
-    constexpr UINT confirm = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-    if ((prefs_.confirmDelete || permanent) &&
-        MessageBoxW(window, (tr(L"删除「") + name + tr(L"」？\n\n") + (permanent ? tr(L"所选方式为永久删除。") : tr(L"所选方式为移到回收站。"))).c_str(),
-                    appName, confirm) != IDYES) return;
-    if (permanent &&
-        MessageBoxW(window, (tr(L"永久删除「") + name + tr(L"」后无法从回收站恢复。仍要删除吗？")).c_str(),
-                    appName, confirm) != IDYES) return;
+    if (prefs_.confirmDelete || permanent) {
+        const auto prompt = tr(L"删除「") + name + tr(L"」？\n\n") +
+            tr(permanent ? L"所选方式为永久删除。" : L"所选方式为移到回收站。");
+        if (!confirmRemoval(window, darkMode_, highContrast_, tr(L"删除图片"), prompt.c_str(),
+                            tr(permanent ? L"继续" : L"移到回收站"))) return;
+        if (permanent) {
+            const auto warning = tr(L"永久删除「") + name + tr(L"」后无法从回收站恢复。仍要删除吗？");
+            if (!confirmRemoval(window, darkMode_, highContrast_, tr(L"永久删除"), warning.c_str(),
+                                tr(L"永久删除"))) return;
+        }
+        // A modal dialog pumps messages and may outlive the displayed picture.
+        if (shuttingDown_ || !hasSourceFile() || current_ != source || prefs_.permanentDelete != permanent) return;
+    }
     const DWORD sourceAttributes = GetFileAttributesW(source.c_str());
     if (sourceAttributes == INVALID_FILE_ATTRIBUTES || (sourceAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         reportFileError(tr(L"找不到要删除的图片文件。"), sourceAttributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY);

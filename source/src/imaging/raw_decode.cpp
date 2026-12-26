@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <string_view>
 #include <libraw/libraw.h>
 
 namespace ippview {
@@ -24,14 +25,16 @@ struct RawApi {
 RawApi loadRaw() {
     const auto module = loadCodecComponent(L"ippview-raw.dll");
     if (!module) return {};
-    // The public pixel buffer is accessed in place, so require the matching structure layout.
-    const auto version = std::bit_cast<decltype(&libraw_versionNumber)>(GetProcAddress(module, "libraw_versionNumber"));
+    // Snapshot and release builds can share a version number but differ in structure layout.
+    const auto version = std::bit_cast<decltype(&libraw_version)>(GetProcAddress(module, "libraw_version"));
+    const char* release = version ? version() : nullptr;
     RawApi api;
     auto bind = [module](auto& target, const char* name) {
         target = std::bit_cast<std::remove_reference_t<decltype(target)>>(GetProcAddress(module, name));
         return target != nullptr;
     };
-    if (version && version() == LIBRAW_VERSION && bind(api.init, "libraw_init") && bind(api.close, "libraw_close") &&
+    if (release && std::string_view(release) == LIBRAW_VERSION_STR &&
+        bind(api.init, "libraw_init") && bind(api.close, "libraw_close") &&
         bind(api.progress, "libraw_set_progress_handler") && bind(api.dataError, "libraw_set_dataerror_handler") &&
         bind(api.open, "libraw_open_wfile") && bind(api.unpack, "libraw_unpack") &&
         bind(api.process, "libraw_dcraw_process")) return api;

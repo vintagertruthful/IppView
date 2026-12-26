@@ -128,7 +128,7 @@ struct PhotoshopDocument {
         }
     }
 
-    bool parse(Input in, bool thumbnailOnly) {
+    bool header(Input& in) {
         if (!in.tag("8BPS")) return false;
         info.version = static_cast<std::uint16_t>(in.be(2));
         if (info.version != 1 && info.version != 2) return false;
@@ -142,6 +142,11 @@ struct PhotoshopDocument {
         if (!in.valid || !width || !height || width > limit || height > limit ||
             !info.channels || info.channels > 56 ||
             (info.bits != 1 && info.bits != 8 && info.bits != 16 && info.bits != 32)) return false;
+        return true;
+    }
+
+    bool parse(Input in, bool thumbnailOnly) {
+        if (!header(in)) return false;
         palette = in.take(in.be(4));
         resources({in.take(in.be(4))});
         if (!in.valid || thumbnailOnly) return in.valid;
@@ -257,7 +262,18 @@ bool readPhotoshop(const DecodeRequest& request, const std::atomic<std::uint64_t
     const bool merged = doc.realMerged && photoshop(doc, canvas, request, pixels, full.has_value(), cancelled);
     if (!merged) {
         pixels = {};
-        if (cancelled() || !photoshopLayers(doc, canvas, pixels, cancelled)) return thumbnail();
+        // First open also precedes chapter detection. A layered PSB without a
+        // composite must be able to reach the reader without a full-size canvas.
+        const bool large = !full && request.maxWidth && request.maxHeight &&
+                           std::uint64_t{doc.width} * doc.height > compatiblePixelLimit;
+        DecodeRequest preview;
+        if (large) {
+            const auto size = previewSize(doc.width, doc.height, request.maxWidth, request.maxHeight);
+            preview.maxWidth = size.first;
+            preview.maxHeight = size.second;
+        }
+        if (cancelled() || !photoshopLayers(doc, canvas, pixels, cancelled, large ? &preview : nullptr))
+            return thumbnail();
     }
     const bool scaled = pixels.w != doc.width || pixels.h != doc.height;
     const auto backend = merged ? L"IppView PSD/PSB" : L"IppView PSD/PSB (raster layers)";
@@ -277,7 +293,17 @@ bool readPhotoshop(const DecodeRequest& request, const std::atomic<std::uint64_t
     return !cancelled();
 }
 
-PixelBuffer readPhotoshopRegion(const RegionRequest& request, const std::atomic<std::uint64_t>& latest) {
+void inspectPhotoshopPage(Bytes header, RegionRequest& page) {
+    Input input{header};
+    PhotoshopDocument doc;
+    if (!doc.header(input)) return;
+    page.decoder = RegionDecoder::Photoshop;
+    page.photoshopWebtoon = true;
+    page.width = doc.width;
+    page.height = doc.height;
+}
+
+static RegionResult decodePhotoshopRegion(const RegionRequest& request, const std::atomic<std::uint64_t>& latest) {
     const auto cancelled = cancellationCheck(latest, request.generation);
     if (cancelled() || request.page || request.archiveTemp) return {};
     PhotoshopFile file;
@@ -290,27 +316,71 @@ PixelBuffer readPhotoshopRegion(const RegionRequest& request, const std::atomic<
                            .generation = request.generation, .embeddedIcc = request.embeddedIcc,
                            .advancedColor = request.advancedColor, .exactPreviewSize = true};
     CompatiblePixels pixels;
-    // A damaged composite may have fallen back to layers. A crop must never
-    // switch pixel sources, even if the damaged rows are outside this view.
-    switch (request.photoshopSource) {
-    case PhotoshopSource::Composite:
-        if (!doc.realMerged || !photoshop(doc, request.region, settings, pixels, false, cancelled,
-                                          request.photoshopWhiteMatte)) return {};
-        break;
-    case PhotoshopSource::Layers:
-        if (!photoshopLayers(doc, request.region, pixels, cancelled)) return {};
-        break;
-    default: return {};
+    // The first real chapter tile chooses a pixel source. Keep it and the matte
+    // decision for subsequent crops, including after an archive member eviction.
+    RegionResult result;
+    const bool choose = request.photoshopWebtoon && request.photoshopSource == PhotoshopSource::None;
+    if (choose || request.photoshopSource == PhotoshopSource::Composite) {
+        const auto matte = choose ? std::optional<bool>{} : std::optional{request.photoshopWhiteMatte};
+        if (doc.realMerged && photoshop(doc, request.region, settings, pixels, false, cancelled, matte,
+                                        request.photoshopWebtoon)) {
+            result.photoshopSource = PhotoshopSource::Composite;
+            result.photoshopWhiteMatte = doc.info.whiteMatte;
+        }
+    }
+    if (result.photoshopSource == PhotoshopSource::None) {
+        if (cancelled() || (!choose && request.photoshopSource != PhotoshopSource::Layers)) return {};
+        pixels = {};
+        if (!photoshopLayers(doc, request.region, pixels, cancelled,
+                             request.photoshopWebtoon ? &settings : nullptr)) return {};
+        result.photoshopSource = PhotoshopSource::Layers;
     }
     if (cancelled()) return {};
     if (!pixels.alpha && pixels.icc.empty() && pixels.format == GUID_WICPixelFormat32bppBGRA &&
-        pixels.w == request.outputWidth && pixels.h == request.outputHeight)
-        return {pixels.w, pixels.h, std::move(pixels.bgra), std::move(pixels.linear)};
+        pixels.w == request.outputWidth && pixels.h == request.outputHeight) {
+        result.pixels = {pixels.w, pixels.h, std::move(pixels.bgra), std::move(pixels.linear)};
+        return result;
+    }
 
     Image image;
     if (!copyExternalPixels({pixels.bgra.data(), pixels.w, pixels.h, pixels.w * 4, pixels.format, pixels.icc},
                             settings, image, {}, true) || cancelled()) return {};
     if (pixels.linear) image.preview.linear = std::move(pixels.linear);
-    return std::move(image.preview);
+    result.pixels = std::move(image.preview);
+    return result;
+}
+
+// As in the retained IppStill pan path, only native SDR samples share a
+// sampling grid. A vertical overlap leaves exactly one new strip to decode.
+RegionResult readPhotoshopRegion(const RegionRequest& request, const std::atomic<std::uint64_t>& latest) {
+    const auto& area = request.region;
+    const auto& prior = request.previousRegion;
+    const auto& old = request.previousPixels;
+    const auto top = std::max(area.y, prior.y);
+    const auto bottom = std::min(area.y + area.height, prior.y + prior.height);
+    const size_t stride = size_t{area.width} * 4;
+    if (!old || request.advancedColor || request.photoshopWebtoon || old->linear ||
+        old->alpha != PixelAlpha::Premultiplied || old->width != prior.width || old->height != prior.height ||
+        area.width != request.outputWidth || area.height != request.outputHeight ||
+        area.x != prior.x || area.width != prior.width || old->bgra.size() != stride * prior.height ||
+        bottom <= top || (top > area.y && bottom < area.y + area.height) || bottom - top == area.height)
+        return decodePhotoshopRegion(request, latest);
+
+    auto strip = request;
+    strip.region.y = top == area.y ? bottom : area.y;
+    strip.outputHeight = strip.region.height = area.height - (bottom - top);
+    auto result = decodePhotoshopRegion(strip, latest);
+    const auto& fresh = result.pixels;
+    if (latest.load(std::memory_order_relaxed) != request.generation) return {};
+    if (fresh.bgra.empty()) return {};
+    if (fresh.linear || fresh.alpha != old->alpha || fresh.width != area.width || fresh.height != strip.outputHeight ||
+        fresh.bgra.size() != stride * strip.outputHeight) return decodePhotoshopRegion(request, latest);
+    PixelBuffer pixels{area.width, area.height};
+    pixels.bgra.resize(stride * area.height);
+    std::memcpy(pixels.bgra.data() + stride * (top - area.y), old->bgra.data() + stride * (top - prior.y),
+                stride * (bottom - top));
+    std::memcpy(pixels.bgra.data() + stride * (strip.region.y - area.y), fresh.bgra.data(), fresh.bgra.size());
+    result.pixels = std::move(pixels);
+    return result;
 }
 } // namespace ippview

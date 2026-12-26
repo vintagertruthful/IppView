@@ -7,7 +7,7 @@ IppView 有权授权的原创代码采用 MIT，应用图标由项目作者原�
 This software is based in part on the work of the Independent JPEG Group.
 
 - JPEG、PNG、TIFF 和 WebP 使用 libjpeg-turbo 3.2.0、libpng 1.6.58、zlib-ng 2.3.3、libtiff 4.7.2，以及 libwebp、libwebpdemux 和 libsharpyuv 1.6.0。WebP 专利声明随包提供。
-- 相机 RAW 完整解码按需加载独立组件 codecs/ippview-raw.dll。LibRaw 0.22.3 选用 CDDL 1.0。完整原始源码随包提供于 licenses/LibRaw-0.22.3.tar.gz。详见同目录的 LibRaw-SOURCE.txt、LibRaw-CDDL.txt、LibRaw-COPYRIGHT.txt、LibRaw-NOTICES.txt。组件复用 libjpeg-turbo 和 zlib-ng。
+- 相机 RAW 完整解码按需加载独立组件 codecs/ippview-raw.dll。LibRaw 0.23.0-Snapshot202611（a8f6488）选用 CDDL 1.0。完整原始源码随包提供于 licenses/LibRaw-0.23.0-Snapshot202611-a8f6488.tar.gz。详见同目录的 LibRaw-SOURCE.txt、LibRaw-CDDL.txt、LibRaw-COPYRIGHT.txt、LibRaw-NOTICES.txt。组件复用 libjpeg-turbo 和 zlib-ng。
 - JPEG XL 使用 libjxl 0.11.2 的解码目标及对应的 Highway、Brotli 和 skcms。IppView 在构建时对 libjxl 的 dec_frame.cc 和 low_memory_render_pipeline.cc 做了局部修改，允许数据齐全的超大多遍图像按组完成系数重建，并为符合条件的静态图按批复用瓦块边界。libjxl 的许可和专利文本随包提供。
 - SVG／SVGZ 使用 LunaSVG 3.5.0 及随附的 PlutoVG 和 stb，并可使用 resvg 0.47.0。Rust 运行库和依赖的许可见 `licenses/resvg`。
 - TGA／DDS 使用 DirectXTex October 2025，JPEG 2000 使用 OpenJPEG 2.5.4，OpenEXR 和 Radiance HDR 使用 TinyEXR 1.0.12 及该源码树的 stb_image。浮点 ICC 转换使用 Little CMS 2.18。

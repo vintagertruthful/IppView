@@ -25,7 +25,12 @@ struct ReadingTileDraw {
 struct VisionMark { Rect rectangle; bool selected{}, qr{}, region{}; };
 
 enum class ReadingEdge { Top, Left, Right, Bottom };
-struct ReadingGrip { Rect rectangle; ReadingEdge edge; bool marked{}; };
+struct ReadingGrip {
+    Rect rectangle;
+    ReadingEdge edge;
+    bool marked{};
+    bool operator==(const ReadingGrip&) const = default;
+};
 
 struct OverviewStyle {
     COLORREF background{};
@@ -73,10 +78,10 @@ struct CanvasAppearance {
     CanvasMotion motion{CanvasMotion::Still};
     std::optional<ComparisonDraw> comparison;
 
-    bool hasOverlays() const {
-        return readingScrollbar || readingGrip || !visionMarks.empty() || dropCue || resizeCueOpacity ||
-               overview || navigationOpacity[0] || navigationOpacity[1];
+    bool needsCanvasOverlay() const {
+        return !visionMarks.empty() || dropCue || resizeCueOpacity || navigationOpacity[0] || navigationOpacity[1];
     }
+    bool hasControls() const { return readingScrollbar || overview || readingGrip; }
 };
 
 inline constexpr std::array<std::uint32_t, 2> checkerColors(bool dark) {
@@ -151,7 +156,8 @@ public:
     void requestCanvasSnapshot();
     PixelBuffer takeCanvasSnapshot();
     bool setDetail(const PixelBuffer& pixels, DetailRegion location, std::uint64_t generation = 0,
-                   std::uint64_t textureBudget = 0, bool keepPrevious = true);
+                   std::uint64_t textureBudget = 0, bool keepPrevious = true, bool readingPair = false);
+    void releaseReadingPair() { previousDetail_ = {}; }
     bool hasDetail() const { return detail_.bitmap != nullptr; }
     std::uint64_t detailGeneration() const { return detail_.generation; }
     std::uint64_t detailTextureBytes() const { return detail_.bytes() + previousDetail_.bytes() + olderDetail_.bytes(); }
@@ -231,15 +237,37 @@ private:
         }
     };
 
+    struct ReadingPill {
+        Rect box;
+        COLORREF color{};
+        float opacity{};
+    };
+    std::array<ReadingPill, 2> readingPills(const CanvasAppearance& appearance) const;
+    void drawReadingPill(ReadingPill pill);
+
     struct PanLayers {
         Microsoft::WRL::ComPtr<IDCompositionVisual> root, background, preview, detail;
+        struct Control {
+            Microsoft::WRL::ComPtr<IDCompositionVisual> visual;
+            float width{}, height{};
+        };
+        std::array<Control, 2> scrollbar;
+        Control grip, panel, indicator;
+        std::optional<ReadingGrip> gripStyle;
+        std::optional<Overview> overview;
+        OverviewStyle overviewStyle;
+        float dpiScale{};
+        bool dark{}, highContrast{}, active{};
         Bitmap source, crop;
         std::uint64_t cropGeneration{};
         COLORREF color{};
         bool managed{};
     };
+    template<class Draw>
+    bool setPanSurface(IDCompositionVisual* visual, D2D1_SIZE_U size, bool alpha, Draw drawContent);
+    bool setPanControls(const CanvasAppearance& appearance, std::uint64_t budget);
     bool setPanContent(IDCompositionVisual* visual, ID2D1Bitmap1* source, COLORREF background);
-    bool presentPan(Point canvas, Rect destination, float scale, COLORREF background);
+    bool presentPan(Point canvas, Rect destination, float scale, const CanvasAppearance& appearance);
     bool startWith(const GraphicsDevice& device);
     bool createPresentation(IDXGIFactory2* factory);
     bool createComposedPresentation(IDXGIFactory2* factory, const DXGI_SWAP_CHAIN_DESC1& description);
@@ -263,7 +291,9 @@ private:
     static bool uploadRows(ID2D1Bitmap1* bitmap, const PixelBuffer& pixels);
     void drawBitmap(ID2D1Bitmap1* bitmap, Rect destination, const View& view, D2D1_INTERPOLATION_MODE interpolation,
                     float opacity = 1);
-    void drawOverview(const Overview& overview, OverviewStyle style, const View& view, float dpiScale);
+    void drawOverviewPanel(const Overview& overview, OverviewStyle style, const View& view, float dpiScale);
+    void drawOverviewIndicator(const Overview& overview, OverviewStyle style, float dpiScale);
+    void drawReadingGrip(const CanvasAppearance& appearance, const ChromePalette& palette);
     void drawNavigation(Point canvas, const CanvasAppearance& appearance, const ChromePalette& palette);
     void setBrushColor(COLORREF color, float opacity = 1);
     void drawReadingTiles(Point canvas, const CanvasAppearance& appearance);

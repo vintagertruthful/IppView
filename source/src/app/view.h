@@ -97,6 +97,7 @@ struct View {
     bool flipX{}, flipY{};
     float readingScale{};
     ReadingWidth readingWidth{};
+    unsigned readingValue{};
     float readingDpi{1};
     double readingTop{};
     bool readingAtEnd{};
@@ -119,11 +120,15 @@ struct View {
         return rect;
     }
 
-    static float readingCanvasWidth(Point canvas, ReadingWidth width, float dpi) {
+    static float readingCanvasWidth(Point canvas, ReadingWidth width, float dpi, float native, unsigned value) {
         switch (width) {
-        case ReadingWidth::Comfortable: return std::min({canvas.x, 720 * dpi, canvas.y * 1.12f});
-        case ReadingWidth::Wide: return std::min({canvas.x, 960 * dpi, canvas.y * 1.45f});
-        case ReadingWidth::Fit: return canvas.x;
+        case ReadingWidth::Comfortable: return std::min({native, canvas.x, 720 * dpi, canvas.y * 1.12f});
+        case ReadingWidth::Wide: return std::min({native, canvas.x, 960 * dpi, canvas.y * 1.45f});
+        case ReadingWidth::Fit: return std::min(native, canvas.x);
+        case ReadingWidth::Actual: return native;
+        case ReadingWidth::Percent: return native * value / 100.0f;
+        case ReadingWidth::Pixels: return static_cast<float>(value);
+        case ReadingWidth::WindowPercent: return std::max(1.0f, std::round(canvas.x * value / 100.0f));
         }
         return canvas.x;
     }
@@ -137,7 +142,7 @@ struct View {
         case ZoomMode::Cover: return std::max(canvas.x / size.x, canvas.y / size.y);
         case ZoomMode::Manual: return manualScale;
         case ZoomMode::Reading: return readingScale > 0 ? readingScale :
-            std::min(1.0f, readingCanvasWidth(canvas, readingWidth, readingDpi) / size.x);
+            readingCanvasWidth(canvas, readingWidth, readingDpi, size.x, readingValue) / size.x;
         case ZoomMode::Fit: return std::min({canvas.x / size.x, canvas.y / size.y, 1.0f});
         }
         return 1;

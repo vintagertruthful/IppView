@@ -342,6 +342,8 @@ void App::dpiChanged() {
 
 int App::runMessageLoop() {
     SetFocus(canvas);
+    updates_.initialize(configPath_, smoke_);
+    scheduleUpdateCheck();
     MSG message{};
     while (nextMessage(message)) {
         if (message.message == WM_MOUSEMOVE && message.hwnd == canvas && dragging_) {
@@ -407,6 +409,9 @@ bool App::nextMessage(MSG& message) {
 
 void App::shutdown() {
     if (std::exchange(shuttingDown_, true)) return;
+    KillTimer(window, updateStartupTimer);
+    KillTimer(window, updatePollTimer);
+    updates_.stop();
     endInspector();
     compare_ = {};
     flushProgress();

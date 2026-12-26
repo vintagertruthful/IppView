@@ -7,7 +7,7 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../release')
 )
 $ErrorActionPreference = 'Stop'
-$version = '0.5.12'
+$version = '0.5.13'
 $box = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $build = (Resolve-Path -LiteralPath (Join-Path $BuildDirectory $Edition)).Path
 $cache = Join-Path $build 'app-x64/CMakeCache.txt'
@@ -20,6 +20,7 @@ $work = [IO.Directory]::CreateDirectory((Join-Path $build 'package-input')).Full
 $utf8 = [Text.UTF8Encoding]::new($true)
 $retiredCodecs = @('codecs\7zxa.dll', 'codecs\heif.dll', 'codecs\libde265.dll', 'codecs\dav1d.dll')
 $retiredLicenses = @(
+    'licenses\LibRaw-0.22.3.tar.gz',
     'licenses\7-Zip-LICENSE.txt', 'licenses\7zxa-LGPL-2.1.txt', 'licenses\GPL-3.0-for-LGPL-3.0.txt',
     'licenses\libheif-COPYING.txt', 'licenses\libde265-COPYING.txt',
     'licenses\dav1d-COPYING.txt', 'licenses\libavif-LICENSE.txt',
@@ -44,8 +45,8 @@ foreach ($relative in $payload) {
 foreach ($notice in 'CDDL', 'COPYRIGHT', 'NOTICES', 'SOURCE') {
     if (!$files.Contains("licenses\LibRaw-$notice.txt")) { throw "Missing LibRaw $notice" }
 }
-$rawSource = $files['licenses\LibRaw-0.22.3.tar.gz']
-if (!$rawSource -or (Get-FileHash -LiteralPath $rawSource).Hash -ne '789f3c33466210a1a0907f747a97c715d21bbf4af712f257fcbbd90111b227e4') {
+$rawSource = $files['licenses\LibRaw-0.23.0-Snapshot202611-a8f6488.tar.gz']
+if (!$rawSource -or (Get-FileHash -LiteralPath $rawSource).Hash -ne '7e01918f571d3a8275015825eeb01fa6c6db4b948475f165d6e8de35ace60c85') {
     throw 'Missing or incorrect LibRaw source archive.'
 }
 $reports = @($rustReports | ForEach-Object { "$rustLicenseFolder\$_" } | Where-Object { $files.Contains($_) })
@@ -129,7 +130,20 @@ for ($g = 0; $g -lt $groups.Count; $g++) {
         $typed = '{#Prog}.' + $ext
         $key = 'Root: HKA; Subkey: "{#Classes}' + $typed
         $when = "; Check: UseTyped($i)"
-        $registry.Add($key + '"; ValueType: string; ValueData: "{cm:Image}"' + $when)
+        # Match fileTypeName in file_associations.cpp, including the legacy JPEG/TIFF aliases.
+        $format = switch ($ext) {
+            { $_ -in 'jpg','jpe','jfif' } { 'JPEG' }
+            'tif' { 'TIFF' }
+            default { $ext.ToUpperInvariant() }
+        }
+        $kind = switch ($ext) {
+            'ico' { 'FileIcon' }
+            { $_ -in 'cur','ani' } { 'FileCursor' }
+            default { 'Image' }
+        }
+        $label = 'ValueType: string; ValueData: "' + $format + ' {cm:' + $kind + '}"'
+        $registry.Add($key + '"; ' + $label + $when)
+        $registry.Add($key + '"; ValueName: "FriendlyTypeName"; ' + $label + $when)
         $registry.Add($key + '\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "IppView"' + $when)
         $registry.Add($key + '\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\ippview.exe"",0"' + $when)
         $registry.Add($key + '\DefaultIcon"; ValueType: expandsz; ValueData: "{code:ShellImageIcon}"' + $when)

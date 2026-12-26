@@ -177,11 +177,31 @@ std::wstring shellImageIcon() {
     return L"shell32.dll,-16823";
 }
 
-LSTATUS registerType(const std::filesystem::path& exe, HKEY root, const std::wstring& id) {
+// Explorer uses the class name for its Type column, independently of ApplicationName.
+// A shared legacy ProgID cannot name one particular format.
+std::wstring fileTypeName(std::wstring_view extension) {
+    const bool chinese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+    if (extension.empty()) return chinese ? L"图片" : L"Image";
+    auto format = extension.substr(1);
+    if (format == L"jpg" || format == L"jpe" || format == L"jfif") format = L"jpeg";
+    if (format == L"tif") format = L"tiff";
+    std::wstring label(format);
+    for (auto& c : label) {
+        if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+    }
+    if (format == L"ico") return label + (chinese ? L" 图标" : L" Icon");
+    if (format == L"cur" || format == L"ani") return label + (chinese ? L" 光标" : L" Cursor");
+    return label + (chinese ? L" 图片" : L" Image");
+}
+
+LSTATUS registerType(const std::filesystem::path& exe, HKEY root, const std::wstring& id,
+                     std::wstring_view extension = {}) {
     const auto key = classes + id;
     const auto icon = L"\"" + exe.wstring() + L"\",0";
+    const auto label = fileTypeName(extension);
     for (const auto& [path, name, value] : {
-        std::tuple<std::wstring, const wchar_t*, std::wstring>{key, nullptr, tr(L"IppView 图片")},
+        std::tuple<std::wstring, const wchar_t*, std::wstring>{key, nullptr, label},
+        {key, L"FriendlyTypeName", label},
         {key + L"\\DefaultIcon", nullptr, shellImageIcon()},
         {key + L"\\Application", L"ApplicationIcon", icon},
         {key + L"\\Application", L"ApplicationName", root == HKEY_CURRENT_USER ? portableName : application},
@@ -252,7 +272,7 @@ LSTATUS setExtension(std::wstring_view extension, const std::filesystem::path& e
         if (knownHandler(current, extension, root) && hasValue(commandKey(current).c_str(), nullptr, root))
             handler = current;
     }
-    const auto registered = registerType(exe, root, handler);
+    const auto registered = registerType(exe, root, handler, handler == progId ? std::wstring_view{} : extension);
     if (registered != ERROR_SUCCESS) return registered;
     const bool alreadyListed = hasValue(path.c_str(), handler.c_str(), root);
     auto status = writeValue(path.c_str(), handler.c_str(), {}, root);

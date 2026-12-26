@@ -37,6 +37,7 @@ constexpr wchar_t choicesClass[] = L"IppView.SettingsChoices";
 constexpr int searchId = 100;
 constexpr int defaultsId = 101;
 constexpr int scrollId = 102;
+constexpr int widthEditId = 103;
 constexpr UINT scrollDragMessage = WM_APP + 1;
 constexpr UINT contentRedrawMessage = WM_APP + 2;
 constexpr UINT_PTR cacheUsageTimer = 1;
@@ -50,6 +51,8 @@ constexpr std::array associationActionLabels{L"全选", L"反选", L"应用关�
 constexpr std::array zoomLabels{L"5% / 格", L"10% / 格", L"15% / 格", L"25% / 格"};
 constexpr std::array readingWheelLabels{L"0.5×", L"0.75×", L"1×", L"1.25×", L"1.5×", L"2×", L"3×"};
 static_assert(readingWheelLabels.size() == readingWheelSteps.size());
+constexpr std::array dragSpeedLabels{L"0.5×", L"1×", L"1.5×", L"2×", L"3×", L"4×", L"6×", L"8×"};
+static_assert(dragSpeedLabels.size() == dragSpeedSteps.size());
 constexpr std::array readingDetectionLabels{L"关闭", L"提示", L"自动进入"};
 constexpr std::array wheelLabels{L"缩放", L"切换图片"};
 constexpr std::array browseLabels{L"快速跳转", L"逐张显示"};
@@ -95,10 +98,12 @@ enum class Field { Language, Theme, SystemDefaults, WindowCorners, WindowLayout,
                    EmbeddedIcc, DisplayIcc, ShowHdrButton, SrgbFallback, CanvasColor, ImageShadow, Wheel, Loop, Overview,
                    Exif, Pixels, Formats, Memory, Shortcut, Pin, Config, About, WheelZoom, FreePan,
                    Toolbar, Cache, DiskCacheLimit, DiskCacheFolder, DiskCacheStatus, SoftwareRendering, MenuStyle, MenuCopy, MenuFiles, MenuOutput, MenuTransforms, ConfirmDelete,
-                   CompressionEnabled, CompressionPercent, CompressionLimit, DeleteMode, WallpaperMode, BorderlessTitle, AnimationBar, BrowsePolicy, Build,
+                   CompressionEnabled, CompressionPercent, CompressionLimit, DeleteMode, WallpaperMode, BorderlessTitle, AnimationBar, BrowsePolicy,
                    ShowThumbnails, PinThumbnails, RawDecode, AnimationBarThumbnails, MenuDiagnostics, DiagnosticFolder,
                    DiagnosticGuide, CopyEnvironment, DefaultWebtoon, CustomReadingWheel, ReadingWheel, ReadingDetection, ReadingScrollbar, ReadingReminder, RememberReading, AutoQr, VisionToolbar, VisionSetup, ReadingTools, LivePhotoPlayback, CornerDetails, CornersBack,
-                   GitHubReleases, MenuTool, MenuOther, MenuReset, CornerOverrideFirst };
+                   GitHubReleases, MenuTool, MenuOther, MenuReset, DefaultReadingWidth,
+                   DragSpeed, ReadingDragSpeed, UpdateCheck, AutoUpdate, UpdatePackage, UpdateReminder,
+                   ReleaseNotes, CornerOverrideFirst };
 constexpr std::array cornerOverrideLabels{L"跟随全局", L"圆角", L"直角"};
 constexpr std::array cornerTargetLabels{
     L"主窗口", L"设置窗口", L"图片编辑器", L"图片信息", L"颜色选择窗口", L"文件操作窗口", L"导出窗口",
@@ -120,7 +125,9 @@ std::span<const wchar_t* const> choiceLabels(Field field) {
     case Field::WheelZoom: return zoomLabels;
     case Field::Wheel: return wheelLabels;
     case Field::ReadingWheel: return readingWheelLabels;
+    case Field::DragSpeed: case Field::ReadingDragSpeed: return dragSpeedLabels;
     case Field::ReadingDetection: return readingDetectionLabels;
+    case Field::DefaultReadingWidth: return readingWidthLabels;
     case Field::BrowsePolicy: return browseLabels;
     case Field::Pixels: return pixelLabels;
     case Field::RawDecode: return rawLabels;
@@ -179,11 +186,12 @@ Section sectionOf(const Row& row) {
     case Field::BorderlessBackground: case Field::BorderlessTitle: return Section::Borderless;
     case Field::Overview: case Field::ShowThumbnails: case Field::PinThumbnails: return Section::Navigation;
     case Field::AnimationBar: case Field::AnimationBarThumbnails: return Section::Animation;
-    case Field::Wheel: case Field::WheelZoom: case Field::FreePan: return Section::Zoom;
+    case Field::Wheel: case Field::WheelZoom: case Field::FreePan: case Field::DragSpeed: return Section::Zoom;
     case Field::Loop: case Field::BrowsePolicy: return Section::Browsing;
     case Field::DefaultWebtoon: case Field::CustomReadingWheel: case Field::ReadingWheel:
+    case Field::ReadingDragSpeed:
     case Field::ReadingDetection: case Field::ReadingScrollbar: case Field::ReadingReminder:
-    case Field::RememberReading: return Section::LongImageReading;
+    case Field::RememberReading: case Field::DefaultReadingWidth: return Section::LongImageReading;
     case Field::EmbeddedIcc: case Field::DisplayIcc: case Field::ShowHdrButton: case Field::SrgbFallback: return Section::Color;
     case Field::Exif: case Field::RawDecode: case Field::Pixels: return Section::Decode;
     case Field::Formats: return Section::Formats;
@@ -263,7 +271,7 @@ constexpr std::array baseRows{
     Row{Page::Advanced, Field::Pin, L"查看器置顶", L"让主查看器保持在其他普通窗口上方。", true, &Preferences::pinned},
     Row{Page::Advanced, Field::Config, L"配置目录", L"查看自动保存的 settings.json 文件。", true},
     Row{Page::About, Field::About, L"IppView 图片查看器",
-        L"ippview是一款开源的现代化UI图片查看器。ipp，即为image，photo，picture的意思。", false},
+        L"IppView 是一款开源图片查看器，界面简洁现代。Ipp 取自 image、photo 和 picture 的首字母。", false},
     Row{Page::Browsing, Field::WheelZoom, L"滚轮缩放步进", L"每滚一格的缩放比例，也适用于 Ctrl + 滚轮。", true},
     Row{Page::Browsing, Field::FreePan, L"允许越界拖动", L"可把图片边缘拖入画布，露出周围背景。", true, &Preferences::freePan},
     Row{Page::Appearance, Field::Toolbar, L"工具栏模式", L"覆盖模式在鼠标移近画布底部时显示半透明工具栏。", true},
@@ -299,8 +307,8 @@ constexpr std::array baseRows{
     Row{Page::Browsing, Field::ReadingWheel, L"阅读滚轮速度", L"调整每格滚动距离。选择后自动开启自定义速度。", true},
     Row{Page::Browsing, Field::RememberReading, L"保存阅读进度", L"仅保存在本机。右键可删除长图或章节进度。", true, &Preferences::rememberReading},
     Row{Page::Browsing, Field::ReadingScrollbar, L"显示滚动条", L"在长图阅读时显示画布右侧的悬浮滚动条。", true, &Preferences::readingScrollbar},
-    Row{Page::About, Field::Build, L"版本与架构", L"", false},
-    Row{Page::About, Field::GitHubReleases, L"GitHub 发布页", L"查看版本说明，下载更新。", true},
+    Row{Page::About, Field::ReleaseNotes, L"更新说明", L"", false},
+    Row{Page::About, Field::GitHubReleases, L"版本与架构", L"", true},
     Row{Page::Appearance, Field::ShowThumbnails, L"显示目录缩略图带", L"在底栏上方显示缩略图。", true, &Preferences::showThumbnails},
     Row{Page::Appearance, Field::PinThumbnails, L"固定目录缩略图带", L"关闭后，鼠标靠近窗口底部时淡入，移开后淡出。", true, &Preferences::pinThumbnails},
     Row{Page::Advanced, Field::ReadingTools, L"识图与长图浮条", L"固定小浮条贴在标题栏下方。固定自动隐藏会先显示工具，再渐隐。自由拖动模式可抓住工具条左侧，收起时贴到最近的边缘。", true},
@@ -337,9 +345,28 @@ constexpr std::array additionalMenuRows{
     Row{Page::ContextMenu, Field::MenuReset, L"显示的菜单项", L"仅控制菜单显示。设置入口始终保留。", true},
 };
 
+constexpr std::array additionalBrowsingRows{
+    Row{Page::Browsing, Field::DefaultReadingWidth, L"默认阅读宽度", L"长图和条漫开始阅读时使用的宽度。", true},
+    Row{Page::Browsing, Field::DragSpeed, L"普通看图拖动速度", L"调整普通图片横向和纵向的拖动速度。", true},
+    Row{Page::Browsing, Field::ReadingDragSpeed, L"阅读拖动速度", L"只调整长图和条漫的纵向拖动速度。", true},
+};
+
+constexpr std::array updateRows{
+    Row{Page::About, Field::UpdateCheck, L"软件更新", L"从 GitHub 获取最新版本信息。", true},
+    Row{Page::About, Field::AutoUpdate, L"自动检查更新", L"有新版本时提醒我。", true, &Preferences::autoUpdateCheck},
+    Row{Page::About, Field::UpdatePackage, L"更新包", L"", true},
+    Row{Page::About, Field::UpdateReminder, L"版本提醒", L"", true},
+};
+
+constexpr bool updateField(Field field) {
+    return field >= Field::UpdateCheck && field <= Field::ReleaseNotes;
+}
+
 constexpr auto rows = [] {
     constexpr size_t menuStart = baseRows.size() + shortcutActions.size() + 1 + cornerKeys.size();
-    std::array<Row, menuStart + additionalMenuRows.size()> result{};
+    constexpr size_t browsingStart = menuStart + additionalMenuRows.size();
+    constexpr size_t updateStart = browsingStart + additionalBrowsingRows.size();
+    std::array<Row, updateStart + updateRows.size()> result{};
     std::ranges::copy(baseRows, result.begin());
     for (size_t i = 0; i < shortcutActions.size(); ++i)
         result[baseRows.size() + i] = {Page::Shortcuts, Field::Shortcut, shortcutActions[i].label, L"", true, nullptr, i};
@@ -349,10 +376,16 @@ constexpr auto rows = [] {
         result[back + 1 + i] = {Page::Appearance,
             static_cast<Field>(static_cast<int>(Field::CornerOverrideFirst) + i), cornerTargetLabels[i], L"", true};
     std::ranges::copy(additionalMenuRows, result.begin() + menuStart);
+    std::ranges::copy(additionalBrowsingRows, result.begin() + browsingStart);
+    std::ranges::copy(updateRows, result.begin() + updateStart);
     return result;
 }();
 static_assert(rowBase + rows.size() <= associationSelect);
 constexpr size_t cornerDetailsRow = std::ranges::find(rows, Field::CornerDetails, &Row::field) - rows.begin();
+constexpr size_t readingWidthRow = std::ranges::find(rows, Field::DefaultReadingWidth, &Row::field) - rows.begin();
+constexpr size_t notesRow = std::ranges::find(rows, Field::ReleaseNotes, &Row::field) - rows.begin();
+constexpr size_t checkRow = std::ranges::find(rows, Field::UpdateCheck, &Row::field) - rows.begin();
+constexpr size_t packageRow = std::ranges::find(rows, Field::UpdatePackage, &Row::field) - rows.begin();
 
 std::wstring executableVersion() {
     std::wstring path(32768, L'\0');
@@ -456,7 +489,11 @@ struct SettingsWindow::Impl {
     Preferences& prefs;
     const std::filesystem::path& path;
     std::function<bool()> changed;
+    std::function<void(UpdateAction, HWND)> updateHandler;
+    UpdateView updateView;
     HWND window{}, search{}, reset{}, scrollbar{}, contentFace{};
+    HWND widthEdit{};
+    ReadingWidth displayedWidth{};
     HWND returnFocus{}, fallbackFocus{};
     HWND choices{}, choiceList{}, choiceAnchor{};
     Field choiceField{};
@@ -540,6 +577,8 @@ struct SettingsWindow::Impl {
     }
     int actionWidth(Field field) const {
         if (previewTiles(field)) return dip(2 * ui::previewTileWidth + ui::previewTileGap);
+        if (uiLanguage() == Language::English && (field == Field::GitHubReleases || field == Field::UpdateCheck || field == Field::UpdatePackage ||
+                                                  field == Field::UpdateReminder)) return dip(158);
         return dip(field == Field::Shortcut ? 224 : isChoice(field) ? 172 :
                    uiLanguage() == Language::English && field == Field::SystemDefaults ? 165 : 130);
     }
@@ -553,14 +592,17 @@ struct SettingsWindow::Impl {
     }
 
     LONG rowTextReserve(const Row& row) const {
+        if (row.field == Field::DefaultReadingWidth && widthInput()) return actionWidth(row.field) + dip(128);
         return row.actionable ? actionWidth(row.field) + dip(32) : dip(16);
     }
 
     bool wrapsDescription(Field field) const {
+        if (field == Field::GitHubReleases || field == Field::UpdateReminder) return false;
+        if (updateField(field)) return true;
         return uiLanguage() == Language::English || field == Field::DiagnosticGuide || field == Field::ReadingTools ||
                field == Field::MenuTool || field == Field::MenuOther || field == Field::MenuReset ||
                field == Field::CompressionEnabled || field == Field::CompressionPercent || field == Field::CompressionLimit ||
-               field == Field::DiskCacheStatus || field == Field::About;
+               field == Field::DiskCacheStatus || field == Field::DefaultReadingWidth || field == Field::About;
     }
 
     void measureRows(const RECT& rc) {
@@ -573,7 +615,8 @@ struct SettingsWindow::Impl {
         for (size_t position = 0; position < visible.size(); ++position) {
             const auto& row = rows[visible[position]];
             if (!rowGroups.empty() && position == groups[rowGroups[position]].first) rowsHeight += groupSpace();
-            int height = row.description[0] ? step() : dip(52);
+            int height = row.description[0] || row.field == Field::UpdatePackage || row.field == Field::ReleaseNotes
+                ? step() : dip(52);
             if (previewTiles(row.field)) height = std::max(height, dip(ui::previewTileHeight + 16));
             const bool wraps = row.field != Field::Shortcut && wrapsDescription(row.field);
             hasWrappedRows |= wraps;
@@ -584,8 +627,12 @@ struct SettingsWindow::Impl {
                 if (!details.empty())
                     DrawTextW(dc, details.c_str(), static_cast<int>(details.size()), &measured,
                               DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                if (row.field == Field::ReleaseNotes) {
+                    TEXTMETRICW metrics{};
+                    if (GetTextMetricsW(dc, &metrics)) measured.bottom = std::min(measured.bottom, 2 * metrics.tmHeight);
+                }
                 height = std::max(height, dip(32) + static_cast<int>(measured.bottom) +
-                    dip(row.field == Field::DiskCacheStatus ? 21 : 10));
+                    dip(progressBar(row.field) ? 21 : 10));
             }
             rowGeometry.push_back({rowsHeight, height});
             rowsHeight += height;
@@ -630,6 +677,8 @@ struct SettingsWindow::Impl {
         // Paint in the parent window's redirection surface using ordinary child coordinates.
         SetWindowPos(contentFace, HWND_TOP, box.left, box.top, box.right - box.left, box.bottom - box.top,
                      SWP_NOACTIVATE | SWP_NOREDRAW);
+        // The native edit paints its own text, selection and caret above the scrolling surface.
+        SetWindowPos(widthEdit, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
     }
 
     RECT rowButtonBounds(RECT card, Field field) const {
@@ -637,6 +686,53 @@ struct SettingsWindow::Impl {
         const LONG y = card.top + (card.bottom - card.top - height) / 2;
         const LONG right = card.right - dip(16);
         return {right - actionWidth(field), y, right, y + height};
+    }
+
+    RECT widthEditFrame(RECT button) const {
+        return {button.left - dip(96), button.top, button.left - dip(8), button.bottom};
+    }
+
+    const ReadingWidthInput* widthInput() const {
+        for (const auto& input : readingWidthInputs)
+            if (input.mode == prefs.readingWidth) return &input;
+        return nullptr;
+    }
+
+    void syncWidthEdit() {
+        if (const auto* input = widthInput())
+            SetWindowTextW(widthEdit, std::to_wstring(prefs.*input->member).c_str());
+    }
+
+    unsigned widthNumber(unsigned maximum) const {
+        // Pasting can bypass ES_NUMBER. Reject partial parses and check the bound after each digit.
+        wchar_t digits[18]{};
+        const int length = GetWindowTextW(widthEdit, digits, static_cast<int>(std::size(digits)));
+        if (length > 16) return 0;
+        unsigned number{};
+        for (int i = 0; i < length; ++i) {
+            if (digits[i] < L'0' || digits[i] > L'9') return 0;
+            number = number * 10 + (digits[i] - L'0');
+            if (number > maximum) return 0;
+        }
+        return number;
+    }
+
+    void commitWidthEdit(bool enter) {
+        const auto* input = widthInput();
+        if (!input || displayedWidth != input->mode) return;
+        const unsigned number = widthNumber(input->maximum);
+        if (!number && enter) {
+            MessageBeep(MB_ICONWARNING);
+            SendMessageW(widthEdit, EM_SETSEL, 0, -1);
+            return;
+        }
+        auto& stored = prefs.*input->member;
+        if (number && stored != number) {
+            stored = number;
+            apply();
+        }
+        syncWidthEdit();
+        if (enter) SetFocus(actions[readingWidthRow]);
     }
 
     bool drawsOnContent(HWND control) const {
@@ -673,6 +769,7 @@ struct SettingsWindow::Impl {
         groupTitle = createUiFont(dip(ui::heading), UiWeight::Semibold);
         editBrush = CreateSolidBrush(colors.card);
         SendMessageW(search, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        SendMessageW(widthEdit, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         SendMessageW(search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(dip(9), dip(7)));
     }
 
@@ -684,6 +781,57 @@ struct SettingsWindow::Impl {
             swprintf_s(amount, L"%.1f MiB", static_cast<double>(counters.PrivateUsage) / (1024 * 1024));
             memory = amount;
         } else memory = tr(L"暂不可用");
+    }
+
+    bool progressBar(Field field) const {
+        return field == Field::DiskCacheStatus ||
+               (field == Field::UpdatePackage && updateView.phase == UpdatePhase::Downloading);
+    }
+
+    bool showUpdateRow(Field field) const {
+        const auto phase = updateView.phase;
+        const bool package = phase == UpdatePhase::Available || phase == UpdatePhase::Downloading ||
+                             phase == UpdatePhase::Ready || phase == UpdatePhase::Applying;
+        if (field == Field::UpdatePackage) return package;
+        if (field == Field::UpdateReminder) return phase == UpdatePhase::Available;
+        if (field == Field::ReleaseNotes) return package && !updateView.notes.empty();
+        return true;
+    }
+
+    bool canCheck() const {
+        const auto phase = updateView.phase;
+        return phase != UpdatePhase::Checking && phase != UpdatePhase::Downloading &&
+               phase != UpdatePhase::Applying && phase != UpdatePhase::Ready;
+    }
+
+    std::wstring updateStatus() const {
+        if (!updateView.message.empty()) return updateView.message;
+        switch (updateView.phase) {
+        case UpdatePhase::Idle: return tr(rows[checkRow].description);
+        case UpdatePhase::Checking: return tr(L"正在检查…");
+        case UpdatePhase::Error: return tr(L"暂不可用");
+        case UpdatePhase::Current: return std::wstring(tr(L"已是最新版本")) +
+            (updateView.version.empty() ? L"" : L" · " + updateView.version);
+        default: return std::wstring(tr(L"最新版本")) + L" · " + updateView.version;
+        }
+    }
+
+    std::wstring packageStatus() const {
+        std::wstring status;
+        switch (updateView.phase) {
+        case UpdatePhase::Downloading:
+            status = std::wstring(tr(L"正在下载")) + L" " + std::to_wstring(std::min(100u, updateView.progress)) + L"%";
+            break;
+        case UpdatePhase::Ready: status = tr(L"下载完成"); break;
+        case UpdatePhase::Applying: status = tr(L"正在更新…"); break;
+        default: status = updateView.portable ? L"ZIP · x64" : L"EXE · x64"; break;
+        }
+        if (updateView.bytes) {
+            wchar_t size[40]{};
+            swprintf_s(size, L" · %.1f MiB", static_cast<double>(updateView.bytes) / (1024 * 1024));
+            status += size;
+        }
+        return status;
     }
 
     std::wstring value(const Row& row) const { return std::wstring(translate(rawValue(row))); }
@@ -715,7 +863,14 @@ struct SettingsWindow::Impl {
         case Field::Overview:
             for (const auto& option : navigatorOptions) if (option.mode == prefs.navigator) return option.label;
             return {};
-        case Field::GitHubReleases: return tr(L"打开发布页");
+        case Field::GitHubReleases: return tr(L"GitHub 发布页");
+        case Field::UpdateCheck: return tr(L"检查更新");
+        case Field::UpdatePackage:
+            if (updateView.phase == UpdatePhase::Downloading) return tr(L"取消下载");
+            if (updateView.phase == UpdatePhase::Applying) return tr(L"正在更新…");
+            if (updateView.phase == UpdatePhase::Ready) return updateView.portable ? tr(L"更新并重启") : tr(L"安装更新");
+            return tr(L"下载更新");
+        case Field::UpdateReminder: return updateView.skipped ? tr(L"恢复提醒") : tr(L"跳过此版本");
         case Field::Memory: return tr(L"刷新");
         case Field::Config: case Field::DiagnosticFolder: case Field::DiskCacheStatus: return tr(L"打开目录");
         case Field::CopyEnvironment: return environmentCopied ? tr(L"已复制") : tr(L"复制");
@@ -727,7 +882,15 @@ struct SettingsWindow::Impl {
         }
     }
     std::wstring description(const Row& row) const {
-        if (row.field == Field::Build) {
+        if (row.field == Field::UpdateCheck) return updateStatus();
+        if (row.field == Field::UpdatePackage) return packageStatus();
+        if (row.field == Field::ReleaseNotes) return updateView.notes;
+        if (row.field == Field::DefaultReadingWidth) {
+            if (const auto* input = widthInput())
+                return L"1–" + std::to_wstring(input->maximum) +
+                    (input->mode == ReadingWidth::Pixels ? L" px" : L"%") + L" · " + tr(L"按 Enter 应用");
+        }
+        if (row.field == Field::GitHubReleases) {
             static const auto build = executableVersion() + (editionDefaultCorners() == WindowCorners::Rounded ? L" · Win11" : L" · Win10") + L" · x64";
             return build;
         }
@@ -1010,6 +1173,9 @@ struct SettingsWindow::Impl {
         SendMessageW(search, EM_LIMITTEXT, 96, 0);
         for (size_t i = 0; i < nav.size(); ++i) nav[i] = button(pageBase + static_cast<int>(i), categories[i].text);
         for (size_t i = 0; i < rows.size(); ++i) if (rows[i].actionable) actions[i] = button(rowBase + static_cast<int>(i), rows[i].title);
+        widthEdit = CreateWindowExW(0, WC_EDITW, nullptr, WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL | ES_RIGHT,
+            0, 0, 1, 1, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(widthEditId)), GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(widthEdit, EM_LIMITTEXT, 16, 0);
         reset = button(defaultsId, tr(L"恢复默认设置"));
         scrollbar = CreateWindowExW(0, WC_SCROLLBARW, tr(L"设置滚动条"), WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | SBS_VERT,
             0, 0, 1, 1, window,
@@ -1111,7 +1277,7 @@ struct SettingsWindow::Impl {
         }
     }
 
-    void filter() {
+    void filter(bool preserveOffset = false) {
         labelCache.clear();
         visible.clear();
         groups.clear();
@@ -1122,6 +1288,12 @@ struct SettingsWindow::Impl {
         const auto formatsTerm = folded(tr(L"支持的图片格式"));
         const auto recognitionTerm = folded(tr(L"识图"));
         const bool menuItemsSearch = !term.empty() && folded(tr(L"显示的菜单项")).find(term) != std::wstring::npos;
+        // Keep search results stable when a button changes from download to cancel or install.
+        constexpr std::array updateLabels{L"检查更新", L"下载更新", L"取消下载", L"安装更新", L"更新并重启",
+                                          L"恢复提醒", L"跳过此版本", L"更新说明"};
+        const auto matches = [&](const wchar_t* label) { return folded(tr(label)).find(term) != std::wstring::npos; };
+        const bool updateSearch = !term.empty() && (std::ranges::any_of(updateRows, matches, &Row::title) ||
+                                                   std::ranges::any_of(updateLabels, matches));
         if (showingFormats()) {
             for (size_t i = 0; i < associationItems.size(); ++i) {
                 const auto& format = associationItems[i].format;
@@ -1133,6 +1305,7 @@ struct SettingsWindow::Impl {
         }
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto& row = rows[i];
+            if (!showUpdateRow(row.field)) continue;
             if ((row.field == Field::ShowHdrButton ||
                  (row.field == Field::Shortcut && shortcutActions[row.shortcut].command == CompareSdr)) &&
                 (!nativeHdrDisplayAvailable || windows10BaselineForced())) continue;
@@ -1146,15 +1319,22 @@ struct SettingsWindow::Impl {
                 }));
             const auto section = sectionOf(row);
             if (term.empty() ? row.page == active :
-                formatSearch || (section == Section::ImageRecognition && term == recognitionTerm) ||
+                formatSearch || (updateSearch && updateField(row.field)) ||
+                (section == Section::ImageRecognition && term == recognitionTerm) ||
                 (menuItemsSearch && isMenuVisibility(row)) ||
-                (row.field == Field::MenuReset && folded(value(row)).find(term) != std::wstring::npos) ||
+                ((row.field == Field::DefaultReadingWidth || row.field == Field::DragSpeed || row.field == Field::ReadingDragSpeed) &&
+                 std::ranges::any_of(choiceLabels(row.field),
+                    [&](const auto* label) { return folded(tr(label)).find(term) != std::wstring::npos; })) ||
+                ((row.field == Field::MenuReset || row.field == Field::GitHubReleases) &&
+                 folded(value(row)).find(term) != std::wstring::npos) ||
                 folded(std::wstring(tr(categories[static_cast<size_t>(row.page)].text)) + L" " + tr(row.title) +
                        L" " + tr(row.description) + L" " + tr(sectionTitles[static_cast<size_t>(section)]) +
                        (row.field == Field::Shortcut ? value(row) : std::wstring{})).find(term) != std::wstring::npos) {
                 visible.push_back(i);
             }
         }
+        if (const auto notes = std::ranges::find(visible, notesRow); notes != visible.end())
+            std::rotate(notes, notes + 1, visible.end());
         if (term.empty() && !visible.empty() && sectionOf(rows[visible.front()]) != Section::None) {
             std::ranges::stable_sort(visible, {}, [](size_t row) { return sectionOf(rows[row]); });
             for (size_t i = 0; i < visible.size(); ++i) {
@@ -1164,7 +1344,7 @@ struct SettingsWindow::Impl {
                 rowGroups.push_back(groups.size() - 1);
             }
         }
-        offset = 0;
+        if (!preserveOffset) offset = 0;
         layout();
         if (showingFormats()) syncAssociations();
     }
@@ -1231,6 +1411,8 @@ struct SettingsWindow::Impl {
         if (!resizing || (hasWrappedRows && layoutSize.cx != rc.right)) measureRows(rc);
         layoutSize = {rc.right, rc.bottom};
         if (!resizing) {
+            if (displayedWidth != prefs.readingWidth || GetFocus() != widthEdit) syncWidthEdit();
+            displayedWidth = prefs.readingWidth;
             MoveWindow(search, dip(45), dip(28), dip(125), dip(23), FALSE);
             for (size_t i = 0; i < nav.size(); ++i) {
                 SetWindowPos(nav[i], nullptr, dip(16), dip(70 + static_cast<int>(i) * 42), dip(162), dip(35),
@@ -1296,9 +1478,20 @@ struct SettingsWindow::Impl {
         for (size_t position = 0; position < visible.size(); ++position) {
             const size_t i = visible[position];
             if (!actions[i]) continue;
-            positionControl(actions[i], rowButtonBounds(bounds(position), rows[i].field));
+            const auto buttonBox = rowButtonBounds(bounds(position), rows[i].field);
+            positionControl(actions[i], buttonBox);
+            if (i == readingWidthRow && widthInput()) {
+                auto edit = widthEditFrame(buttonBox);
+                edit.left += dip(6);
+                edit.right -= dip(29);
+                edit.top += dip(7);
+                edit.bottom -= dip(4);
+                positionControl(widthEdit, edit);
+                InvalidateRect(widthEdit, nullptr, FALSE);
+            }
             onPage[i] = true;
         }
+        if (pageChanged && (!onPage[readingWidthRow] || !widthInput())) ShowWindow(widthEdit, SW_HIDE);
         if (!pageChanged) return;
         for (size_t i = 0; i < actions.size(); ++i) {
             if (actions[i] && !onPage[i] && (GetWindowLongPtrW(actions[i], GWL_STYLE) & WS_VISIBLE))
@@ -1311,7 +1504,8 @@ struct SettingsWindow::Impl {
         if (target == offset) return;
         closeChoices();
         offset = target;
-        if (!scrollbarDrag || !contentFace) layoutScrollingControls();
+        if (!scrollbarDrag || !contentFace || (widthInput() && std::ranges::find(visible, readingWidthRow) != visible.end()))
+            layoutScrollingControls();
         SetScrollPos(scrollbar, SB_CTL, offset, highContrast || !contentFace);
         if (contentFace) invalidateContent();
         else {
@@ -1320,10 +1514,19 @@ struct SettingsWindow::Impl {
         }
     }
 
+    void refreshValues() {
+        if (displayedWidth != prefs.readingWidth) {
+            layout();
+            return;
+        }
+        if (GetFocus() != widthEdit) syncWidthEdit();
+        for (const auto index : visible) syncAction(index);
+    }
+
     void apply() {
         const bool failed = saveFailed;
         saveFailed = !changed();
-        for (const auto index : visible) syncAction(index);
+        refreshValues();
         if (failed != saveFailed) {
             RECT footer = client();
             footer.top = bottom();
@@ -1335,7 +1538,12 @@ struct SettingsWindow::Impl {
     void syncAction(size_t index) {
         const HWND action = actions[index];
         if (!action) return;
-        const auto label = std::wstring(tr(rows[index].title)) + L" · " + value(rows[index]);
+        auto label = std::wstring(tr(rows[index].title)) + L" · " + value(rows[index]);
+        if (index == checkRow || index == packageRow) {
+            label += L" · " + description(rows[index]);
+            const bool enabled = index == checkRow ? canCheck() : updateView.phase != UpdatePhase::Applying;
+            if ((IsWindowEnabled(action) != FALSE) != enabled) EnableWindow(action, enabled);
+        }
         wchar_t old[160]{};
         if (GetWindowTextW(action, old, static_cast<int>(std::size(old))) && label == old) return;
         SetWindowTextW(action, label.c_str());
@@ -1360,11 +1568,16 @@ struct SettingsWindow::Impl {
         case Field::WheelZoom:
             return static_cast<int>(std::ranges::find(wheelZoomSteps, prefs.wheelZoomPercent) - wheelZoomSteps.begin());
         case Field::Wheel: return prefs.wheelPages;
+        case Field::DragSpeed: case Field::ReadingDragSpeed: {
+            const auto speed = field == Field::DragSpeed ? prefs.dragPercent : prefs.readingDragPercent;
+            return static_cast<int>(std::ranges::find(dragSpeedSteps, speed) - dragSpeedSteps.begin());
+        }
         case Field::ReadingWheel: {
             const auto speed = prefs.customReadingWheel ? prefs.readingWheelPercent : 100u;
             return static_cast<int>(std::ranges::find(readingWheelSteps, speed) - readingWheelSteps.begin());
         }
         case Field::ReadingDetection: return static_cast<int>(prefs.longImageDetection);
+        case Field::DefaultReadingWidth: return static_cast<int>(prefs.readingWidth);
         case Field::BrowsePolicy: return prefs.sequentialBrowse;
         case Field::Pixels: return prefs.pixels;
         case Field::Background: return prefs.checker;
@@ -1440,11 +1653,21 @@ struct SettingsWindow::Impl {
         case Field::WheelZoom: prefs.wheelZoomPercent = wheelZoomSteps[index]; break;
         case Field::Overview: prefs.navigator = navigatorOptions[index].mode; break;
         case Field::Wheel: prefs.wheelPages = index != 0; break;
+        case Field::DragSpeed: prefs.dragPercent = dragSpeedSteps[index]; break;
+        case Field::ReadingDragSpeed: prefs.readingDragPercent = dragSpeedSteps[index]; break;
         case Field::ReadingWheel:
             prefs.readingWheelPercent = readingWheelSteps[index];
             prefs.customReadingWheel = true;
             break;
         case Field::ReadingDetection: prefs.longImageDetection = static_cast<LongImageDetection>(index); break;
+        case Field::DefaultReadingWidth:
+            prefs.readingWidth = static_cast<ReadingWidth>(index);
+            apply();
+            if (widthInput() && IsWindowVisible(widthEdit)) {
+                SetFocus(widthEdit);
+                SendMessageW(widthEdit, EM_SETSEL, 0, -1);
+            }
+            return;
         case Field::BrowsePolicy: prefs.sequentialBrowse = index != 0; break;
         case Field::Pixels: prefs.pixels = index != 0; break;
         case Field::Background: prefs.checker = index != 0; break;
@@ -1682,6 +1905,21 @@ struct SettingsWindow::Impl {
             if (editVisionSettings(window, prefs, dark, highContrast)) apply();
             return;
         case Field::GitHubReleases: openLink(L"https://github.com/vintagertruthful/IppView/releases"); return;
+        case Field::UpdateCheck:
+            if (canCheck() && updateHandler) updateHandler(UpdateAction::Check, window);
+            return;
+        case Field::UpdatePackage:
+            if (!updateHandler) return;
+            switch (updateView.phase) {
+            case UpdatePhase::Available: updateHandler(UpdateAction::Download, window); break;
+            case UpdatePhase::Downloading: updateHandler(UpdateAction::Cancel, window); break;
+            case UpdatePhase::Ready: updateHandler(UpdateAction::Apply, window); break;
+            default: break;
+            }
+            return;
+        case Field::UpdateReminder:
+            if (showUpdateRow(field) && updateHandler) updateHandler(UpdateAction::Skip, window);
+            return;
         case Field::Formats: toggleFormats(); return;
         case Field::CornerDetails: case Field::CornersBack:
             editingCorners = field == Field::CornerDetails;
@@ -1735,6 +1973,10 @@ struct SettingsWindow::Impl {
             GetWindowTextW(search, input, static_cast<int>(std::size(input)));
             query = input;
             filter();
+        } else if (id == widthEditId) {
+            if (notification == EN_KILLFOCUS) commitWidthEdit(false);
+            if (notification == EN_CHANGE || notification == EN_KILLFOCUS || notification == EN_SETFOCUS)
+                invalidateContent();
         } else if (id == defaultsId) {
             const auto language = prefs.language;
             prefs = {};
@@ -1856,7 +2098,12 @@ struct SettingsWindow::Impl {
             const auto title = !query.empty() && menuItem
                 ? std::wstring(tr(L"右键菜单")) + L" · " + tr(row.title) : std::wstring{};
             const auto label = title.empty() ? translate(row.title) : std::wstring_view(title);
-            if (row.field == Field::Shortcut || (menuItem && !row.description[0])) {
+            if (row.field == Field::GitHubReleases || row.field == Field::UpdateReminder) {
+                const auto name = row.field == Field::UpdateReminder && updateView.skipped ? tr(L"已跳过此版本") : tr(row.title);
+                const auto details = row.field == Field::GitHubReleases ? description(row) : updateView.version;
+                drawLabel(dc, rowTitle, {labelX, card.top + 1, labelRight, card.bottom - 1},
+                          std::wstring(name) + L" · " + details, colors.text, colors.card);
+            } else if (row.field == Field::Shortcut || (menuItem && !row.description[0])) {
                 drawLabel(dc, rowTitle, {labelX, card.top + 1, labelRight, card.bottom - 1},
                           label, colors.text, colors.card);
             } else {
@@ -1864,13 +2111,16 @@ struct SettingsWindow::Impl {
                           label, colors.text, colors.card);
                 const RECT descriptionBox{labelX, card.top + dip(32), labelRight, card.bottom - dip(8)};
                 const auto details = description(row);
-                if (wrapsDescription(row.field)) text(dc, font, colors.muted, details, descriptionBox, DT_WORDBREAK);
+                if (row.field == Field::ReleaseNotes)
+                    text(dc, font, colors.muted, details, descriptionBox, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+                else if (wrapsDescription(row.field)) text(dc, font, colors.muted, details, descriptionBox, DT_WORDBREAK);
                 else drawLabel(dc, font, descriptionBox, translate(details), colors.muted, colors.card);
-                if (row.field == Field::DiskCacheStatus && labelRight > labelX) {
+                if (progressBar(row.field) && labelRight > labelX) {
                     const LONG width = labelRight - labelX;
                     const LONG y = card.bottom - dip(13);
-                    const auto quota = cacheOptions().quota;
-                    const auto used = std::min(cacheUsage(), quota);
+                    const bool download = row.field == Field::UpdatePackage;
+                    const auto quota = download ? 100u : cacheOptions().quota;
+                    const auto used = std::min(download ? updateView.progress : cacheUsage(), quota);
                     const LONG filled = quota ? static_cast<LONG>(width * static_cast<double>(used) / quota) : 0;
                     rounded(dc, {labelX, y, labelRight, y + dip(4)}, dip(4), colors.border, colors.border);
                     if (filled > 0)
@@ -1878,6 +2128,18 @@ struct SettingsWindow::Impl {
                 }
             }
             const HWND control = actions[visible[position]];
+            if (row.field == Field::DefaultReadingWidth) {
+                if (const auto* input = widthInput()) {
+                    const RECT frame = widthEditFrame(rowButtonBounds(card, row.field));
+                    const bool focused = GetFocus() == widthEdit;
+                    const COLORREF border = focused && !widthNumber(input->maximum) ? chromePalette(dark, highContrast).danger :
+                        focused ? colors.accent : colors.border;
+                    rounded(dc, frame, dip(ui::buttonDiameter), colors.card, border);
+                    text(dc, font, colors.muted, input->mode == ReadingWidth::Pixels ? L"px" : L"%",
+                         {frame.right - dip(27), frame.top, frame.right - dip(4), frame.bottom},
+                         DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                }
+            }
             if (contentFace && control)
                 drawContentButton(control, dc, rowButtonBounds(card, row.field));
         }
@@ -2042,8 +2304,10 @@ struct SettingsWindow::Impl {
                     const RECT arrow{x - dip(7), y - dip(7), x + dip(7), y + dip(7)};
                     drawChromeGlyph(dc, arrow, choiceAnchor == button ? Glyph::ChevronUp : Glyph::ChevronDown,
                                     dpi / 96.0f, IsWindowEnabled(button) ? colors.text : colors.muted, background);
-                } else text(dc, font, colors.text, label, box, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+                } else text(dc, font, IsWindowEnabled(button) ? colors.text : colors.muted,
+                            label, box, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
             }
+            if (rowControl && rows[id - rowBase].page == Page::About) drawKeyboardFocus(button, dc, box, colors.accent);
         }
     }
 
@@ -2121,7 +2385,10 @@ struct SettingsWindow::Impl {
             else if (self->showingFormats() && !self->associationItems.empty())
                 self->refreshAssociations(self->pendingAssociations());
             break;
-        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_NCLBUTTONDOWN: self->closeChoices(true); break;
+        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_NCLBUTTONDOWN:
+            self->closeChoices(true);
+            if (GetFocus() == self->widthEdit) SetFocus(window);
+            break;
         case WM_SIZE: if (wp != SIZE_MINIMIZED) self->layout(true); return 0;
         case WM_MOUSEWHEEL: self->scrollTo(self->offset - GET_WHEEL_DELTA_WPARAM(wp) * self->step() / WHEEL_DELTA); return 0;
         case scrollDragMessage:
@@ -2166,7 +2433,7 @@ struct SettingsWindow::Impl {
             self->associationActions = {};
             self->associationNote.clear();
             self->formatsExpanded = false;
-            self->window = self->search = nullptr;
+            self->window = self->search = self->widthEdit = nullptr;
             self->scrollbar = self->contentFace = nullptr;
             self->scrollbarDrag.reset();
             self->scrollDragQueued = false;
@@ -2182,6 +2449,44 @@ struct SettingsWindow::Impl {
 SettingsWindow::SettingsWindow(Preferences& preferences, const std::filesystem::path& path, std::function<bool()> changed)
     : impl_(std::make_unique<Impl>(preferences, path, std::move(changed))) {}
 SettingsWindow::~SettingsWindow() = default;
+
+void SettingsWindow::setUpdateHandler(std::function<void(UpdateAction, HWND)> handler) {
+    impl_->updateHandler = std::move(handler);
+}
+
+void SettingsWindow::setUpdateView(const UpdateView& view) {
+    auto& self = *impl_;
+    const auto previous = self.updateView.phase;
+    self.updateView = view;
+    if (!self.window || std::ranges::none_of(self.visible, [](size_t i) { return updateField(rows[i].field); })) return;
+    if (previous == UpdatePhase::Downloading && view.phase == previous) {
+        self.syncAction(packageRow);
+        self.invalidateContent();
+        if (!self.contentFace) InvalidateRect(self.window, nullptr, FALSE);
+        return;
+    }
+    // A press on Cancel must never activate Install when the transfer finishes before release.
+    if (previous == UpdatePhase::Downloading) {
+        const HWND button = self.actions[packageRow];
+        SendMessageW(button, WM_CANCELMODE, 0, 0);
+        if (GetCapture() == button) ReleaseCapture();
+    }
+    self.filter(true);
+}
+
+void SettingsWindow::openUpdates(HWND owner, HWND fallbackFocus) {
+    auto& self = *impl_;
+    self.active = Page::About;
+    self.editingCorners = false;
+    if (self.window) {
+        if (self.query.empty()) self.filter();
+        else SetWindowTextW(self.search, L"");
+    }
+    open(owner, fallbackFocus);
+    if (!self.window) return;
+    const HWND action = self.actions[self.showUpdateRow(Field::UpdatePackage) ? packageRow : checkRow];
+    if (IsWindowVisible(action) && IsWindowEnabled(action)) SetFocus(action);
+}
 
 void SettingsWindow::open(HWND owner, HWND fallbackFocus) {
     auto& self = *impl_;
@@ -2230,7 +2535,7 @@ void SettingsWindow::update(bool dark, bool highContrast) {
 }
 
 void SettingsWindow::refreshValues() {
-    if (impl_->window) for (const auto index : impl_->visible) impl_->syncAction(index);
+    if (impl_->window) impl_->refreshValues();
 }
 
 bool SettingsWindow::handle(MSG& message) {
@@ -2241,6 +2546,26 @@ bool SettingsWindow::handle(MSG& message) {
         return true;
     }
     if (!self.window || (message.hwnd != self.window && !IsChild(self.window, message.hwnd))) return false;
+    if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN) {
+        const int index = GetDlgCtrlID(message.hwnd) - rowBase;
+        if (index >= 0 && index < static_cast<int>(rows.size()) && rows[index].page == Page::About) {
+            if (!(message.lParam & (1LL << 30)) && IsWindowEnabled(message.hwnd))
+                SendMessageW(message.hwnd, BM_CLICK, 0, 0);
+            return true;
+        }
+    }
+    if (message.message == WM_KEYDOWN && message.hwnd == self.widthEdit) {
+        if (message.wParam == VK_RETURN) { self.commitWidthEdit(true); return true; }
+        if (message.wParam == VK_ESCAPE) {
+            self.syncWidthEdit();
+            SetFocus(self.actions[readingWidthRow]);
+            return true;
+        }
+        if (message.wParam == 'A' && GetKeyState(VK_CONTROL) < 0) {
+            SendMessageW(self.widthEdit, EM_SETSEL, 0, -1);
+            return true;
+        }
+    }
     if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) { self.close(); return true; }
     if (message.message == WM_KEYDOWN && message.wParam == 'F' && GetKeyState(VK_CONTROL) < 0) {
         SetFocus(self.search);

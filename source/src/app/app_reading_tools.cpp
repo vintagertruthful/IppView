@@ -8,6 +8,12 @@
 namespace ippview::viewer {
 
 namespace {
+std::wstring readingWidthLabel(ReadingWidth mode, unsigned value) {
+    std::wstring label = tr(readingWidthLabels[static_cast<size_t>(mode)]);
+    if (value) label += L" · " + std::to_wstring(value) + (mode == ReadingWidth::Pixels ? L" px" : L"%");
+    return label;
+}
+
 constexpr ULONGLONG readingTipDelay = 80;
 constexpr ULONGLONG readingRevealDelay = 110;
 constexpr ULONGLONG readingCloseDelay = 300;
@@ -157,10 +163,7 @@ std::wstring App::readingTooltipText(HWND button) const {
     text += uiLanguage() == Language::English ? L": " : L"：";
     if (inWebtoon() ? webtoonWidth_.has_value() : view_.readingScale > 0)
         return text + std::to_wstring(std::lround(currentZoom() * 100)) + L"%";
-    const auto mode = inWebtoon() ? prefs_.readingWidth : view_.readingWidth;
-    const auto* width = mode == ReadingWidth::Wide ? L"宽幅阅读" :
-        mode == ReadingWidth::Fit ? L"适应窗口" : L"舒适宽度";
-    return text + tr(width);
+    return text + readingWidthLabel(view_.readingWidth, view_.readingValue);
 }
 
 void App::hideReadingTooltip(bool suppress) {
@@ -584,15 +587,19 @@ void App::openReadingWidths() {
     if (!reading() || readingLocked_ || !hasImage() || activeContextMenu_) return;
     const HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    const auto append = [&](Command id, const wchar_t* label, ReadingWidth width) {
-        const bool selected = inWebtoon() ? !webtoonWidth_ && prefs_.readingWidth == width :
-                                            !view_.readingScale && view_.readingWidth == width;
-        const auto check = selected ? MF_CHECKED : 0;
-        AppendMenuW(menu, MF_STRING | check, id, tr(label));
-    };
-    append(ReadingComfortable, L"舒适宽度", ReadingWidth::Comfortable);
-    append(ReadingWide, L"宽幅阅读", ReadingWidth::Wide);
-    append(ReadingFit, L"适应窗口", ReadingWidth::Fit);
+    constexpr std::array commands{ReadingComfortable, ReadingWide, ReadingFit, ReadingActual,
+                                  ReadingPercent, ReadingPixels, ReadingWindowPercent};
+    static_assert(commands.size() == readingWidthLabels.size());
+    const bool manual = inWebtoon() ? webtoonWidth_.has_value() : view_.readingScale > 0;
+    for (size_t i = 0; i < commands.size(); ++i) {
+        const auto mode = static_cast<ReadingWidth>(i);
+        const auto label = readingWidthLabel(mode, readingValue(prefs_, mode));
+        const auto check = !manual && view_.readingWidth == mode ? MF_CHECKED : 0;
+        AppendMenuW(menu, MF_STRING | check, commands[i], label.c_str());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ReadingSaveDefault, tr(L"设为默认阅读宽度"));
+    AppendMenuW(menu, MF_STRING, ReadingRestoreDefault, tr(L"恢复默认阅读宽度"));
     RECT anchor{};
     if (!IsWindowVisible(readingButtons_[0]) || !GetWindowRect(readingButtons_[0], &anchor)) {
         POINT point{std::max(0, static_cast<int>(canvasSize().x) - dip(145)), readingControlsTop() + dip(36)};
@@ -614,18 +621,33 @@ void App::setReadingWidth(ReadingWidth width) {
     if (!reading() || readingLocked_ || !hasImage()) return;
     stopReadingScroll();
     releaseReadingScrollbar();
-    if (inWebtoon()) {
-        webtoonWidth_.reset();
-    } else {
-        view_.readingScale = 0;
-        view_.readingWidth = width;
-        view_.pan.x = 0;
-    }
-    prefs_.readingWidth = width;
+    chooseReadingWidth(width);
+    if (!inWebtoon()) view_.pan.x = 0;
     scheduleProgress();
-    applySettings();
-    SetFocus(canvasWindow());
     refresh();
+}
+
+void App::saveReadingWidth() {
+    if (!reading() || readingLocked_ || !hasImage() || (inWebtoon() && !webtoon_->ready())) return;
+    const bool manual = inWebtoon() ? webtoonWidth_.has_value() : view_.readingScale > 0;
+    if (manual) {
+        const auto width = std::lround(inWebtoon() ? webtoon_->width() :
+                                       view_.orientedSize(imageSize()).x * view_.readingScale);
+        if (width < 1 || width > static_cast<long>(maxReadingPixels)) {
+            warn(L"可保存的阅读宽度为 1 到 16384 像素。");
+            return;
+        }
+        prefs_.readingWidth = ReadingWidth::Pixels;
+        prefs_.readingPixels = static_cast<unsigned>(width);
+    } else prefs_.readingWidth = view_.readingWidth;
+    const bool sameDefault = prefs_.readingWidth == appliedPrefs_.readingWidth &&
+                             prefs_.readingPixels == appliedPrefs_.readingPixels;
+    if (!applySettings()) {
+        warn(L"未能保存设置，请检查写入权限。");
+        return;
+    }
+    if (manual && sameDefault) setReadingWidth(prefs_.readingWidth);
+    showBrowseFeedback(L"已保存默认阅读宽度");
 }
 
 COLORREF readingPanelBackground(bool darkTheme, bool highContrast) {

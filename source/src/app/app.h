@@ -24,6 +24,8 @@
 #include "webtoon.h"
 #include "win_handle.h"
 #include "window_rules.h"
+#include "updates.h"
+#include "update_bubble.h"
 #include "worker.h"
 #include <shellapi.h>
 #include <array>
@@ -338,6 +340,17 @@ private:
     void saveViewerPlacement();
     Preferences prefs_, appliedPrefs_, savedPrefs_;
     std::unique_ptr<SettingsWindow> settings_;
+    UpdateSession updates_;
+    UpdateBubble updateBubble_;
+    Clock::time_point updateFirstIdle_{}, noticeTick_{};
+    std::chrono::milliseconds noticeLeft_{};
+    HWND updateOwner_{};
+    void scheduleUpdateCheck();
+    void updateAction(UpdateAction action, HWND owner, bool automatic = false);
+    void refreshUpdates();
+    void updateTick();
+    void layoutUpdateBubble();
+    void chooseUpdateBubble(BubbleChoice choice);
     ImageEditor editor_;
     StyledContextMenu* activeContextMenu_{};
     int wheelRemainder_{};
@@ -425,6 +438,7 @@ private:
     Clock::duration panInterval_{};
     Clock::time_point nextPanFrame_{}, armedFrame_{};
     bool panPending_{};
+    void panChanged();
     void presentPanFrame(Clock::time_point now);
     Clock::time_point viewMotionUntil_{};
     double presentedMs_{};
@@ -445,6 +459,8 @@ private:
     std::optional<PendingDetail> pendingDetail_;
     std::optional<DetailRegion> activeDetail_;
     std::optional<ImageRegion> lastDetailView_;
+    ImageRegion readingBand_{};
+    std::shared_ptr<const PixelBuffer> readingPixels_;
     Clock::time_point detailBlendStart_{};
     RECT infoLabel_{}, zoomLabel_{};
     HWND zoomInput_{}, liveVideo_{};
@@ -465,6 +481,8 @@ private:
     SmokeOptions smoke_;
     FILE* smokeDetailEvents_{};
     std::uint64_t smokeFrameCount_{};
+    unsigned smokeReadingFrames_{}, smokeReadingCovered_{}, smokeReadingRequests_{};
+    double smokeReadingOffset_{}, smokeReadingDecodeMs_{};
     bool smokePreviewReused_{};
     std::optional<DetailRegion> smokeBgraRegion_;
     IppStillDetailStatus ippStillDetailStatus_{};
@@ -514,6 +532,10 @@ private:
     Point wheelPoint(LPARAM coordinates) const;
     bool inWebtoon() const { return webtoon_ && webtoon_->active(); }
     bool reading() const { return inWebtoon() || view_.mode == ZoomMode::Reading; }
+    bool isPhotoshopReading() const {
+        return !inWebtoon() && view_.mode == ZoomMode::Reading &&
+               (image_.regionDecoder == RegionDecoder::Photoshop || image_.photoshopSource != PhotoshopSource::None);
+    }
     bool canStartWebtoon() const;
     bool commandAvailable(Command id) const {
         if (id == WebtoonReading && picks_.filtered) return false;
@@ -607,7 +629,9 @@ private:
     int readingControlsTop() const { return dip(borderless_ ? 38 : 12); }
     void paintReadingPanel(HDC dc, RECT rect);
     void openReadingWidths();
+    void chooseReadingWidth(ReadingWidth width);
     void setReadingWidth(ReadingWidth width);
+    void saveReadingWidth();
     float readingBottom() const;
     std::optional<ReadingScrollbar> readingScrollbar() const;
     void stopReadingScroll();
@@ -739,7 +763,7 @@ private:
     void moveWindowDrag(POINT screen);
     void stopWindowDrag();
     bool applySettings();
-    void openSettings();
+    void openSettings(bool showUpdates = false);
     LRESULT appMessage(UINT message, WPARAM wp, LPARAM lp);
     LRESULT windowMessage(UINT message, WPARAM wp, LPARAM lp);
     LRESULT calculateClientArea(WPARAM wp, LPARAM lp);

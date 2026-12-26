@@ -28,12 +28,12 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.10240
 AppName=IppView
 UninstallDisplayName=IppView
-AppVersion=0.5.12
+AppVersion=0.5.13
 AppPublisher=IppView contributors
 AppPublisherURL=https://github.com/vintagertruthful/IppView
-VersionInfoVersion=0.5.12.0
-VersionInfoProductVersion=0.5.12.0
-VersionInfoProductTextVersion=0.5.12
+VersionInfoVersion=0.5.13.0
+VersionInfoProductVersion=0.5.13.0
+VersionInfoProductTextVersion=0.5.13
 DefaultDirName={autopf}\{#Product}
 AppendDefaultDirName=no
 DisableDirPage=no
@@ -87,8 +87,12 @@ zh.Conflict=该目录已有其他安装或便携版，请选择空目录。旧�
 en.Conflict=Choose an empty folder. Uninstall an older installer edition before continuing.
 zh.Upgrade=请沿用已登记的安装目录，或先卸载当前版本。
 en.Upgrade=Use the existing installation folder or uninstall this edition first.
-zh.Image=IppView 图片
-en.Image=IppView image
+zh.Image=图片
+en.Image=Image
+zh.FileIcon=图标
+en.FileIcon=Icon
+zh.FileCursor=光标
+en.FileCursor=Cursor
 zh.View=使用 IppView 查看图片。
 en.View=View images with IppView.
 
@@ -122,6 +126,7 @@ Root: HKA; Subkey: "{#Caps}"; ValueType: string; ValueName: "ApplicationName"; V
 Root: HKA; Subkey: "{#Caps}"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "{cm:View}"
 Root: HKA; Subkey: "{#Caps}"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\ippview.exe"",0"
 Root: HKA; Subkey: "{#Classes}{#Prog}"; ValueType: string; ValueData: "{cm:Image}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "{#Classes}{#Prog}"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "{cm:Image}"
 Root: HKA; Subkey: "{#Classes}{#Prog}\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "IppView"
 Root: HKA; Subkey: "{#Classes}{#Prog}\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\ippview.exe"",0"
 Root: HKA; Subkey: "{#Classes}{#Prog}\DefaultIcon"; ValueType: expandsz; ValueData: "{code:ShellImageIcon}"

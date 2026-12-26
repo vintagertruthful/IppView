@@ -1,17 +1,17 @@
 IppView RAW decoder (codecs/ippview-raw.dll)
 
-The LibRaw 0.22.3 component is distributed under the Common Development and
+The LibRaw 0.23.0-Snapshot202611 component is distributed under the Common Development and
 Distribution License, version 1.0 (CDDL-1.0). See LibRaw-CDDL.txt for the
 license and LibRaw-COPYRIGHT.txt and LibRaw-NOTICES.txt for attributions.
 The terms of IppView do not restrict your rights to the LibRaw source.
 
 The complete unmodified upstream source and documentation, including
-LICENSE.CDDL, are in LibRaw-0.22.3.tar.gz next to this notice.
+LICENSE.CDDL, are in LibRaw-0.23.0-Snapshot202611-a8f6488.tar.gz next to this notice.
 You can also download the same archive from
-https://www.libraw.org/data/LibRaw-0.22.3.tar.gz
-SHA-256 789f3c33466210a1a0907f747a97c715d21bbf4af712f257fcbbd90111b227e4
+https://codeload.github.com/LibRaw/LibRaw/tar.gz/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3
+SHA-256 7e01918f571d3a8275015825eeb01fa6c6db4b948475f165d6e8de35ace60c85
 
-To unpack, run tar -xzf LibRaw-0.22.3.tar.gz in a writable directory.
+To unpack, run tar -xzf LibRaw-0.23.0-Snapshot202611-a8f6488.tar.gz in a writable directory.
 To reproduce this configuration with the IppView build kit, use a Visual
 Studio 2022 x64 developer prompt with CMake and Ninja on PATH. Use an
 external ASCII output directory, with inputs pointing to the IppView tree

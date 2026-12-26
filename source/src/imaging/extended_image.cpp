@@ -322,6 +322,10 @@ static bool readLegacyTiffPreview(const DecodeRequest& request, const std::atomi
 }
 
 bool readRawEmbeddedPreview(const DecodeRequest& request, const std::atomic<std::uint64_t>& latest, Image& image) {
+    // Nikon's first IFD is often a 160x120 thumbnail. Rank the SubIFD previews by area first.
+    const auto extension = request.path.extension();
+    if (!_wcsicmp(extension.c_str(), L".nef") || !_wcsicmp(extension.c_str(), L".nrw"))
+        return readCameraPreview(request, latest, image) || readLegacyTiffPreview(request, latest, image);
     return readLegacyTiffPreview(request, latest, image) || readCameraPreview(request, latest, image);
 }
 #endif

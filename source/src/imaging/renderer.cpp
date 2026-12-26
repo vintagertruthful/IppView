@@ -569,16 +569,23 @@ PixelBuffer Renderer::takeCanvasSnapshot() {
 }
 
 bool Renderer::setDetail(const PixelBuffer& pixels, DetailRegion location, std::uint64_t generation,
-                         std::uint64_t textureBudget, bool keepPrevious) {
+                         std::uint64_t textureBudget, bool keepPrevious, bool readingPair) {
     if (!context_ || pixels.width != location.width || pixels.height != location.height ||
         (pixels.linear && linearBitmap_ && (pixels.linear->hdr != hdrImage_ || pixels.linear->hdrTransfer != hdrTransfer_)) ||
         (linearImageActive_ && !pixels.linear)) return false;
     // The oldest slot cannot survive another upload. Release it before counting
     // the incoming bitmap against the upload budget.
     olderDetail_ = {};
+    // The third band cannot join a reading pair. Drop it before uploading
+    // the replacement so a reversal never temporarily holds three textures.
+    if (readingPair) previousDetail_ = {};
     // A pair larger than the cache limit cannot survive the upload. Reuse the
     // existing SDR texture instead of allocating another one on each pan step.
-    const bool replace = !textureBudget && location.bytes() + detail_.bytes() > smallRegionByteLimit;
+    // During a reading grab, two scaled bands can share one ordinary 16 MiB
+    // region budget. Native bands already reuse their decoded overlapping rows.
+    const auto pairLimit = readingPair && !detail_.region.native() && !detail_.linear ?
+        regionByteLimit : smallRegionByteLimit;
+    const bool replace = !textureBudget && location.bytes() + detail_.bytes() > pairLimit;
     if ((replace || location.bytes() > regionByteLimit) && !pixels.linear) {
         previousDetail_ = {};
         if (detail_.bitmap && detail_.region.width == pixels.width && detail_.region.height == pixels.height &&
@@ -608,7 +615,7 @@ bool Renderer::setDetail(const PixelBuffer& pixels, DetailRegion location, std::
     // the same D2D bitmaps on every pass. Only IppStill supplies a texture budget.
     const bool panCache = textureBudget && cacheBitmap_ && !linearBitmap_ && !pixels.linear &&
         location.native() && detail_.region.native() && !detail_.linear;
-    const auto limit = panCache ? regionByteLimit : smallRegionByteLimit;
+    const auto limit = panCache ? regionByteLimit : pairLimit;
     if (keepPrevious && detail_.bitmap && detail_.bytes() + uploaded.bytes() <= limit) {
         if (panCache && previousDetail_.region.native() && !previousDetail_.linear &&
             detailTextureBytes() + uploaded.bytes() <= limit)
@@ -766,7 +773,7 @@ void Renderer::setBrushColor(COLORREF color, float opacity) {
     brush_->SetColor(uiColor(ink));
 }
 
-void Renderer::drawOverview(const Overview& overview, OverviewStyle style, const View& view, float dpiScale) {
+void Renderer::drawOverviewPanel(const Overview& overview, OverviewStyle style, const View& view, float dpiScale) {
     const float radius = 8 * dpiScale;
     const auto outline = D2D1::RoundedRect(d2dRect(overview.panel), radius, radius);
     setBrushColor(style.background);
@@ -780,6 +787,9 @@ void Renderer::drawOverview(const Overview& overview, OverviewStyle style, const
         context_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gripX + i * 5 * dpiScale, gripY), 1.2f * dpiScale, 1.2f * dpiScale), brush_.Get());
     drawBitmap(linearImageActive_ ? linearBitmap_.Get() : image_.Get(), overview.thumbnail, view,
                D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR);
+}
+
+void Renderer::drawOverviewIndicator(const Overview& overview, OverviewStyle style, float dpiScale) {
     setBrushColor(style.indicator);
     context_->DrawRectangle(d2dRect(overview.visible), brush_.Get(), 1.5f * dpiScale);
 }
@@ -857,17 +867,19 @@ void Renderer::drawReadingTiles(Point canvas, const CanvasAppearance& appearance
 // WARP runs the reconstruction shader on the CPU. During a drag the source
 // pixels do not move relative to each other. Publish the two rasters once,
 // then let the window compositor translate them together on each input.
-bool Renderer::setPanContent(IDCompositionVisual* visual, ID2D1Bitmap1* source, COLORREF background) {
-    const auto size = source ? source->GetPixelSize() : D2D1::SizeU(1, 1);
+template<class Draw>
+bool Renderer::setPanSurface(IDCompositionVisual* visual, D2D1_SIZE_U size, bool alpha, Draw drawContent) {
     ComPtr<IDCompositionSurface> layer;
     if (FAILED(composition_->CreateSurface(size.width, size.height, DXGI_FORMAT_B8G8R8A8_UNORM,
-                                         DXGI_ALPHA_MODE_IGNORE, &layer))) return false;
+                                         alpha ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE,
+                                         &layer))) return false;
     ComPtr<IDXGISurface> update;
     POINT offset{};
     if (FAILED(layer->BeginDraw(nullptr, IID_PPV_ARGS(&update), &offset))) return false;
     const auto properties = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96, 96);
     Bitmap target;
     bool ok = SUCCEEDED(context_->CreateBitmapFromDxgiSurface(update.Get(), &properties, &target));
     if (ok) {
@@ -877,8 +889,7 @@ bool Renderer::setPanContent(IDCompositionVisual* visual, ID2D1Bitmap1* source, 
                         offset.x + static_cast<float>(size.width), offset.y + static_cast<float>(size.height)};
         // A composition surface may share an atlas with unrelated content.
         context_->PushAxisAlignedClip(d2dRect(area), D2D1_ANTIALIAS_MODE_ALIASED);
-        context_->Clear(d2dColor(background));
-        if (source) drawBitmap(source, area, View{}, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        drawContent(area);
         context_->PopAxisAlignedClip();
         ok = SUCCEEDED(context_->EndDraw());
         if (displayTransform_) displayTransform_->SetInput(0, nullptr);
@@ -889,10 +900,105 @@ bool Renderer::setPanContent(IDCompositionVisual* visual, ID2D1Bitmap1* source, 
     return SUCCEEDED(layer->EndDraw()) && ok && SUCCEEDED(visual->SetContent(layer.Get()));
 }
 
-bool Renderer::presentPan(Point canvas, Rect destination, float scale, COLORREF background) {
+bool Renderer::setPanContent(IDCompositionVisual* visual, ID2D1Bitmap1* source, COLORREF background) {
+    const auto size = source ? source->GetPixelSize() : D2D1::SizeU(1, 1);
+    return setPanSurface(visual, size, false, [&](Rect area) {
+        context_->Clear(d2dColor(background));
+        if (source) drawBitmap(source, area, View{}, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    });
+}
+
+std::array<Renderer::ReadingPill, 2> Renderer::readingPills(const CanvasAppearance& appearance) const {
+    const auto& [track, thumb, active] = *appearance.readingScrollbar;
+    const bool contrast = appearance.highContrast;
+    const COLORREF surface = contrast ? GetSysColor(COLOR_WINDOW) : appearance.dark ? RGB(20, 20, 20) : RGB(255, 255, 255);
+    const COLORREF ink = contrast ? GetSysColor(COLOR_WINDOWTEXT) : appearance.dark ? RGB(240, 240, 240) : RGB(28, 28, 28);
+    const float center = (track.left + track.right) / 2, half = thumb.width() / 2 + appearance.dpiScale;
+    return {ReadingPill{{center - half, track.top, center + half, track.bottom}, surface,
+                        contrast || transparent() ? 1.0f : active ? .75f : .40f},
+            ReadingPill{thumb, ink, contrast ? 1.0f : active ? .85f : .65f}};
+}
+
+void Renderer::drawReadingPill(ReadingPill pill) {
+    setBrushColor(pill.color, pill.opacity);
+    const float radius = pill.box.width() / 2;
+    context_->FillRoundedRectangle(D2D1::RoundedRect(d2dRect(pill.box), radius, radius), brush_.Get());
+}
+
+bool Renderer::setPanControls(const CanvasAppearance& appearance, std::uint64_t budget) {
+    if (!appearance.hasControls() && !pan_.scrollbar.front().visual && !pan_.overview && !pan_.gripStyle) return true;
+    if (appearance.hasControls() && !brush_) return false;
+    const float dpi = appearance.dpiScale;
+    const bool restyle = pan_.dpiScale != dpi || pan_.dark != appearance.dark ||
+                         pan_.highContrast != appearance.highContrast;
+    // Match drawOverlays order. Paint each small translucent surface in canvas
+    // coordinates once. Position changes only move its composition visual.
+    auto* below = pan_.detail.Get();
+    const auto control = [&](PanLayers::Control& layer, Rect box, bool dirty, auto paint) {
+        auto& visual = layer.visual;
+        if (box.width() <= 0 || box.height() <= 0) {
+            if (visual && FAILED(pan_.root->RemoveVisual(visual.Get()))) return false;
+            layer = {};
+            return true;
+        }
+        const auto size = D2D1::SizeU(static_cast<UINT>(std::ceil(box.width())),
+                                      static_cast<UINT>(std::ceil(box.height())));
+        const auto bytes = std::uint64_t{size.width} * size.height * 4;
+        if (bytes > budget) return false;
+        budget -= bytes;
+        if (!visual && (FAILED(composition_->CreateVisual(&visual)) ||
+                        FAILED(pan_.root->AddVisual(visual.Get(), TRUE, below)))) return false;
+        below = visual.Get();
+        if (restyle || dirty || std::abs(layer.width - box.width()) > .01f ||
+            std::abs(layer.height - box.height()) > .01f) {
+            if (!setPanSurface(visual.Get(), size, true, [&](Rect area) {
+                context_->Clear(D2D1::ColorF(0, 0, 0, 0));
+                context_->SetTransform(D2D1::Matrix3x2F::Translation(area.left - box.left, area.top - box.top));
+                paint();
+                context_->SetTransform(D2D1::Matrix3x2F::Identity());
+            })) return false;
+            layer.width = box.width();
+            layer.height = box.height();
+        }
+        return SUCCEEDED(visual->SetOffsetX(box.left)) && SUCCEEDED(visual->SetOffsetY(box.top));
+    };
+    const bool active = appearance.readingScrollbar && appearance.readingScrollbar->active;
+    const auto pills = appearance.readingScrollbar ? readingPills(appearance) : std::array<ReadingPill, 2>{};
+    for (size_t i = 0; i < pills.size(); ++i) {
+        if (!control(pan_.scrollbar[i], pills[i].box, active != pan_.active, [&] { drawReadingPill(pills[i]); }))
+            return false;
+    }
+    const auto padded = [dpi](Rect r) {
+        return Rect{r.left - dpi, r.top - dpi, r.right + dpi, r.bottom + dpi};
+    };
+    const auto& nav = appearance.overview;
+    const auto& style = appearance.overviewStyle;
+    const bool redraw = nav && (!pan_.overview || pan_.overviewStyle != style ||
+        nav->thumbnail != pan_.overview->thumbnail || nav->handle != pan_.overview->handle);
+    if (!control(pan_.panel, nav ? padded(nav->panel) : Rect{}, redraw,
+                 [&] { drawOverviewPanel(*nav, style, View{}, dpi); }) ||
+        !control(pan_.indicator, nav ? padded(nav->visible) : Rect{}, redraw,
+                 [&] { drawOverviewIndicator(*nav, style, dpi); })) return false;
+    const auto& grip = appearance.readingGrip;
+    if (!control(pan_.grip, grip ? grip->rectangle : Rect{}, grip != pan_.gripStyle,
+                 [&] { drawReadingGrip(appearance, chromePalette(appearance.dark, appearance.highContrast)); }))
+        return false;
+    pan_.gripStyle = grip;
+    pan_.overview = nav;
+    pan_.overviewStyle = style;
+    pan_.active = active;
+    pan_.dpiScale = dpi;
+    pan_.dark = appearance.dark;
+    pan_.highContrast = appearance.highContrast;
+    return true;
+}
+
+bool Renderer::presentPan(Point canvas, Rect destination, float scale, const CanvasAppearance& appearance) {
+    const auto background = appearance.background;
     const auto size = image_->GetPixelSize();
     // Bound the transient copies, including the detail layer, independently of zoom.
-    if (std::uint64_t{size.width} * size.height * 4 + detail_.bytes() > nativeRegionByteLimit) return false;
+    const auto bytes = std::uint64_t{size.width} * size.height * 4 + detail_.bytes();
+    if (bytes > nativeRegionByteLimit) return false;
     if (!pan_.root || pan_.source.Get() != image_.Get() || pan_.color != background ||
         pan_.managed != displayProfileActive_) {
         PanLayers layers;
@@ -929,6 +1035,7 @@ bool Renderer::presentPan(Point canvas, Rect destination, float scale, COLORREF 
         if (!place(pan_.detail.Get(), destination.left + r.source.x * scale, destination.top + r.source.y * scale,
                    r.source.width * scale / r.width, r.source.height * scale / r.height)) return false;
     }
+    if (!setPanControls(appearance, nativeRegionByteLimit - bytes)) return false;
     if (FAILED(compositionTarget_->SetRoot(pan_.root.Get())) || FAILED(composition_->Commit())) return false;
     compositionVisible_ = true;
     return true;
@@ -1075,41 +1182,9 @@ void Renderer::drawImage(const View& view, Point canvas, Point image, const Canv
     }
 }
 
-void Renderer::drawOverlays(const View& view, Point canvas, const CanvasAppearance& appearance) {
+void Renderer::drawReadingGrip(const CanvasAppearance& appearance, const ChromePalette& palette) {
     const float dpiScale = appearance.dpiScale;
-    const bool dark = appearance.dark, highContrast = appearance.highContrast;
-    const auto palette = chromePalette(dark, highContrast);
-    if (brush_ && !appearance.visionMarks.empty()) {
-        for (const auto& mark : appearance.visionMarks) {
-            const auto bounds = d2dRect(mark.rectangle);
-            const bool outline = mark.qr || mark.region || highContrast;
-            if (!mark.qr && !highContrast) {
-                setBrushColor(palette.accent, mark.selected ? 0.43f : 0.17f);
-                context_->FillRectangle(bounds, brush_.Get());
-            }
-            if (outline) {
-                setBrushColor(palette.accent);
-                context_->DrawRectangle(bounds, brush_.Get(), 2 * dpiScale);
-            }
-        }
-    }
-    drawNavigation(canvas, appearance, palette);
-    if (appearance.readingScrollbar && brush_) {
-        const auto& scrollbar = *appearance.readingScrollbar;
-        const auto fillPill = [&](Rect box, COLORREF color, float opacity) {
-            setBrushColor(color, opacity);
-            const float radius = box.width() / 2;
-            context_->FillRoundedRectangle(D2D1::RoundedRect(d2dRect(box), radius, radius), brush_.Get());
-        };
-        const COLORREF surface = highContrast ? GetSysColor(COLOR_WINDOW) : dark ? RGB(20, 20, 20) : RGB(255, 255, 255);
-        const COLORREF ink = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : dark ? RGB(240, 240, 240) : RGB(28, 28, 28);
-        const float railCenter = (scrollbar.track.left + scrollbar.track.right) / 2;
-        const float railHalfWidth = scrollbar.thumb.width() / 2 + dpiScale;
-        fillPill({railCenter - railHalfWidth, scrollbar.track.top, railCenter + railHalfWidth, scrollbar.track.bottom},
-                 surface, highContrast || transparent() ? 1.0f : scrollbar.active ? 0.75f : 0.40f);
-        fillPill(scrollbar.thumb, ink, highContrast ? 1.0f : scrollbar.active ? 0.85f : 0.65f);
-    }
-    if (appearance.overview) drawOverview(*appearance.overview, appearance.overviewStyle, view, dpiScale);
+    const bool highContrast = appearance.highContrast;
     if (appearance.readingGrip && brush_) {
         auto [box, edge, marked] = *appearance.readingGrip;
         // The painted tab is shallower than its hover and click area.
@@ -1156,6 +1231,35 @@ void Renderer::drawOverlays(const View& view, Point canvas, const CanvasAppearan
         context_->PopAxisAlignedClip();
         context_->SetAntialiasMode(antialias);
     }
+}
+
+void Renderer::drawOverlays(const View& view, Point canvas, const CanvasAppearance& appearance) {
+    const float dpiScale = appearance.dpiScale;
+    const bool dark = appearance.dark, highContrast = appearance.highContrast;
+    const auto palette = chromePalette(dark, highContrast);
+    if (brush_ && !appearance.visionMarks.empty()) {
+        for (const auto& mark : appearance.visionMarks) {
+            const auto bounds = d2dRect(mark.rectangle);
+            const bool outline = mark.qr || mark.region || highContrast;
+            if (!mark.qr && !highContrast) {
+                setBrushColor(palette.accent, mark.selected ? 0.43f : 0.17f);
+                context_->FillRectangle(bounds, brush_.Get());
+            }
+            if (outline) {
+                setBrushColor(palette.accent);
+                context_->DrawRectangle(bounds, brush_.Get(), 2 * dpiScale);
+            }
+        }
+    }
+    drawNavigation(canvas, appearance, palette);
+    if (appearance.readingScrollbar && brush_) {
+        for (const auto& pill : readingPills(appearance)) drawReadingPill(pill);
+    }
+    if (appearance.overview) {
+        drawOverviewPanel(*appearance.overview, appearance.overviewStyle, view, dpiScale);
+        drawOverviewIndicator(*appearance.overview, appearance.overviewStyle, dpiScale);
+    }
+    drawReadingGrip(appearance, palette);
     if (appearance.resizeCueOpacity > 0 && brush_ && canvas.x > 2 * dpiScale && canvas.y > 2 * dpiScale) {
         setBrushColor(palette.accent, .5f * appearance.resizeCueOpacity);
         const float inset = .5f * dpiScale;
@@ -1197,15 +1301,16 @@ bool Renderer::drawFrame(const View& view, Point image, const CanvasAppearance& 
     displayProfileActive_ = !floatOutput() && manage && buildDisplayTransform(legacyLinear);
     linearImageActive_ = floating || (legacyLinear && displayProfileActive_);
     const auto background = transparent() ? D2D1::ColorF(0, 0, 0, 0) : uiColor(d2dColor(appearance.background));
-    const bool overlays = appearance.hasOverlays();
-    // Only an unadorned SDR image can move independently of the canvas.
+    const bool overlay = appearance.needsCanvasOverlay();
+    const bool controls = appearance.hasControls();
     if (appearance.motion != CanvasMotion::Pan) {
         panUnavailable_ = false;
     } else if (!panUnavailable_ && warp_ && composed() && !floatOutput() && !linearImageActive_ &&
                !captureCanvas_ && !stretch && !appearance.liveResize && !appearance.pixels &&
                !view.turns && !view.flipX && !view.flipY && !appearance.shadow && !appearance.checker &&
-               !appearance.canvasChecker && !appearance.webtoon && !appearance.comparison && !overlays && appearance.detailOpacity >= 1) {
-        if (presentPan(canvas, view.bounds(canvas, image), view.scale(canvas, image), appearance.background)) return true;
+               !appearance.canvasChecker && !appearance.webtoon && !appearance.comparison && !overlay &&
+               (!controls || view.mode == ZoomMode::Reading) && appearance.detailOpacity >= 1) {
+        if (presentPan(canvas, view.bounds(canvas, image), view.scale(canvas, image), appearance)) return true;
         // Avoid retrying a failed allocation on every pointer message.
         panUnavailable_ = true;
     }
@@ -1217,7 +1322,7 @@ bool Renderer::drawFrame(const View& view, Point image, const CanvasAppearance& 
     if (appearance.webtoon) drawReadingTiles(canvas, appearance);
     else if (appearance.comparison) drawComparison(view, canvas, image, appearance, background);
     else drawImage(view, canvas, image, appearance, background);
-    if (overlays) drawOverlays(view, canvas, appearance);
+    if (overlay || controls) drawOverlays(view, canvas, appearance);
     if (stretch) context_->SetTransform(D2D1::Matrix3x2F::Identity());
     const HRESULT result = context_->EndDraw();
     if (displayTransform_) displayTransform_->SetInput(0, nullptr);

@@ -65,6 +65,7 @@ enum class ContextMenuStyle { Modern, Classic };
 enum class NavigatorMode { Embedded, Detached, Right, Left, Auto, Off };
 inline constexpr std::array themeLabels{L"跟随系统", L"浅色", L"深色"};
 inline constexpr std::array readingWheelSteps{50u, 75u, 100u, 125u, 150u, 200u, 300u};
+inline constexpr std::array dragSpeedSteps{50u, 100u, 150u, 200u, 300u, 400u, 600u, 800u};
 inline constexpr std::array wheelZoomSteps{5u, 10u, 15u, 25u};
 // Zero disables the corresponding cap. The compression action still requires a smaller copy.
 inline constexpr std::array compressionPercents{
@@ -138,14 +139,20 @@ struct Preferences {
     bool wheelPages = false;
     unsigned wheelZoomPercent = 10;
     bool freePan = false;
+    unsigned dragPercent = 100;
     LongImageDetection longImageDetection = LongImageDetection::Prompt;
+    bool autoUpdateCheck = true;
     bool defaultWebtoon = false;
     bool customReadingWheel = false;
     unsigned readingWheelPercent = 150;
+    unsigned readingDragPercent = 100;
     bool readingScrollbar = true;
     bool readingReminder = true;
     bool rememberReading = false;
     ReadingWidth readingWidth = ReadingWidth::Comfortable;
+    unsigned readingPercent = 100;
+    unsigned readingPixels = 1000;
+    unsigned readingWindowPercent = 80;
     bool pixels = false;
     bool autoExif = true;
     bool embeddedIcc = true;
@@ -190,6 +197,38 @@ struct Preferences {
     bool permanentDelete = false;
     bool wallpaperFit = false;
 };
+
+inline constexpr std::array readingWidthLabels{L"舒适宽度", L"宽幅阅读", L"适应窗口", L"实际大小",
+                                        L"原图百分比", L"固定像素宽度", L"窗口宽度百分比"};
+static_assert(readingWidthLabels.size() == static_cast<size_t>(ReadingWidth::WindowPercent) + 1);
+
+struct ReadingWidthInput {
+    ReadingWidth mode;
+    const wchar_t* key;
+    unsigned Preferences::*member;
+    unsigned maximum;
+};
+inline constexpr std::array readingWidthInputs{
+    ReadingWidthInput{ReadingWidth::Percent, L"readingPercent", &Preferences::readingPercent, maxReadingPercent},
+    ReadingWidthInput{ReadingWidth::Pixels, L"readingPixels", &Preferences::readingPixels, maxReadingPixels},
+    ReadingWidthInput{ReadingWidth::WindowPercent, L"readingWindowPercent", &Preferences::readingWindowPercent, maxReadingWindowPercent}
+};
+
+inline unsigned readingValue(const Preferences& prefs, ReadingWidth mode) {
+    for (const auto& input : readingWidthInputs)
+        if (input.mode == mode) return prefs.*input.member;
+    return 0;
+}
+
+struct UpdateReminder {
+    unsigned checkedAt{}, remindAfter{};
+    std::wstring skipped, postponed;
+    bool enabled = true;
+};
+
+UpdateReminder updateReminder(const std::filesystem::path& path);
+bool claimUpdateCheck(const std::filesystem::path& path, unsigned now, bool automatic);
+bool setUpdateReminder(const std::filesystem::path& path, std::wstring_view version, unsigned remindAfter);
 
 std::filesystem::path preferencesPath();
 Preferences loadPreferences(const std::filesystem::path& path);

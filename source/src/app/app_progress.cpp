@@ -1,4 +1,5 @@
 #include "app.h"
+#include "confirm_removal.h"
 
 #include <algorithm>
 #include <ranges>
@@ -113,8 +114,7 @@ void App::loadReadingProgress(bool offer, bool wholeChapter) {
     beginReading(imageSize());
     const auto size = canvasSize(), image = imageSize();
     if (mark.widthDip > 0)
-        view_.readingScale = static_cast<float>(std::clamp(mark.widthDip * dpi_ / image.x,
-            static_cast<double>(View::minManualScale), static_cast<double>(View::maxManualScale)));
+        view_.readingScale = static_cast<float>(std::clamp(mark.widthDip * dpi_, 1.0, 1048576.0) / image.x);
     const double scale = view_.scale(size, image);
     view_.scrollReading(size, image, mark.y * image.y * scale - size.y / 2);
     view_.pan.x = (0.5 - mark.x) * image.x * scale;
@@ -134,7 +134,14 @@ void App::restoreChapterProgress() {
         const auto page = webtoon_->position(rank);
         if (!page || !matchesPage(*page, *mark)) continue;
         if (mark->widthDip > 0) {
-            webtoonWidth_ = static_cast<float>(std::clamp(mark->widthDip * dpi_, 1.0, 1048576.0));
+            const float savedWidth = static_cast<float>(std::clamp(mark->widthDip * dpi_, 1.0, 1048576.0));
+            // Older records store a displayed width, not a zoom mode. Do not
+            // turn it into an extreme chapter-wide scale on a narrow page.
+            const float expected = webtoon_->pageWidth(rank);
+            if (std::abs(savedWidth - expected) > 0.01f) {
+                chooseReadingWidth(ReadingWidth::Pixels);
+                webtoonWidth_ = savedWidth;
+            }
             syncWebtoonGeometry();
         }
         webtoon_->restore(rank, mark->x, mark->y, mark->jumped != 0);
@@ -171,7 +178,7 @@ std::optional<ReadingMark> App::readingMark() const {
         mark.x = page->x;
         mark.y = page->y;
         mark.jumped = page->jumped;
-        mark.widthDip = webtoonWidth_.value_or(0) / dpi_;
+        mark.widthDip = std::min(1048576.0, static_cast<double>(webtoon_->width()) / dpi_);
     } else {
         if (view_.turns || view_.flipX || view_.flipY || fileRevision(current_) != file) return {};
         const auto size = canvasSize(), image = imageSize();
@@ -179,7 +186,7 @@ std::optional<ReadingMark> App::readingMark() const {
         if (image.x <= 0 || image.y <= 0 || size.y <= 0 || view_.readingLimit(size, image) <= 0) return {};
         mark.x = std::clamp(0.5 - view_.pan.x / (image.x * scale), 0.0, 1.0);
         mark.y = std::clamp((view_.readingOffset(size, image) + size.y / 2) / (image.y * scale), 0.0, 1.0);
-        mark.widthDip = view_.readingScale * image.x / dpi_;
+        mark.widthDip = std::min(1048576.0, scale * image.x / dpi_);
     }
     if (entry) {
         if (!archiveUnchanged(*entry.archive) || (entry.item().encrypted && !entry.password)) return {};
@@ -222,7 +229,8 @@ void App::clearProgress(Command action) {
     const auto question = all ? L"清空所有阅读进度？" :
                           chapter ? L"删除本章的阅读进度？" : L"删除本图的阅读进度？";
     const auto epoch = progressEpoch_;
-    if (MessageBoxW(window, tr(question), appName, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES ||
+    if (!confirmRemoval(window, darkMode_, highContrast_, tr(L"阅读进度"), tr(question),
+                        tr(all ? L"清空" : L"删除")) ||
         shuttingDown_ || epoch != progressEpoch_) return;
     if (!eraseProgress(configPath_, key)) {
         warn(L"未能删除阅读进度，请检查写入权限。");

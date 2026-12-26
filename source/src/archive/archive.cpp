@@ -498,7 +498,8 @@ bool isWebtoonPath(const std::filesystem::path& path) {
            _wcsicmp(ext.c_str(), L".jpe") == 0 || _wcsicmp(ext.c_str(), L".jfif") == 0 ||
            _wcsicmp(ext.c_str(), L".png") == 0 || _wcsicmp(ext.c_str(), L".apng") == 0 ||
            _wcsicmp(ext.c_str(), L".webp") == 0 || _wcsicmp(ext.c_str(), L".avif") == 0 ||
-           _wcsicmp(ext.c_str(), L".avifs") == 0;
+           _wcsicmp(ext.c_str(), L".avifs") == 0 || _wcsicmp(ext.c_str(), L".psd") == 0 ||
+           _wcsicmp(ext.c_str(), L".psb") == 0;
 }
 
 bool visitArchivePrefixes(const ArchiveImage& first, const std::atomic<std::uint64_t>& latest,

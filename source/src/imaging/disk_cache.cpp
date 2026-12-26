@@ -388,7 +388,8 @@ std::optional<DiskCacheKey> diskPreviewKey(const DecodeRequest& r) {
     if (!r.diskOptions || r.archive || r.jpegQuickOnly || r.photoshopQuickOnly || !r.maxWidth || !r.maxHeight) return {};
     const auto extension = r.path.extension();
     if (_wcsicmp(extension.c_str(), L".svg") == 0 || _wcsicmp(extension.c_str(), L".svgz") == 0) return {};
-    unsigned previewKind = isRawPath(r.path) ? 5 : sameImageExtension(L".jxl", extension.native()) ? 6 : 1;
+    // Older RAW entries can be thumbnail fallbacks even for a full sensor request.
+    unsigned previewKind = isRawPath(r.path) ? 13 : sameImageExtension(L".jxl", extension.native()) ? 6 : 1;
 #ifdef IPPVIEW_IPPSTILL_HDR
     // Older HEIF previews can be SDR-only even for advanced colour requests, or show a sequence cover.
     if (sameImageExtension(L".heic", extension.native())) previewKind = 3;

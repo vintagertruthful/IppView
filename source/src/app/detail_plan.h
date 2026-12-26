@@ -176,6 +176,107 @@ inline DetailRegion panReserve(DetailRegion plan, ImageRegion visible, unsigned 
     return {area, w, h};
 }
 
+// Reading keeps one vertical band at a stable density. Prefer native rows so
+// the next worker can copy the overlap. Never enlarge a scaled source beyond
+// the normal native scratch budget just to fetch speculative pixels.
+inline DetailRegion readingBand(DetailRegion fallback, ImageRegion visible, unsigned width, unsigned height,
+                                const std::optional<ImageRegion>& previous, float scale, bool limitedCpu, bool grab) {
+    const auto pixels = static_cast<unsigned>(regionByteLimit / 4);
+    const auto extra = limitedCpu ? visible.height * 3 / 4 : visible.height * 3 / 2;
+    auto area = visible;
+    if (grab && visible.width && visible.height) {
+        // Share the band across both axes. Choose the same source margin
+        // in X and Y, giving unused horizontal space back to vertical motion.
+        const bool native = fitsDetail(visible.width, visible.height, pixels);
+        const auto limit = native ? pixels : static_cast<unsigned>(nativeRegionByteLimit / 4);
+        const auto budget = std::min<std::uint64_t>(limit, std::uint64_t{visible.width} * (visible.height + extra));
+        if (std::uint64_t{visible.width} * visible.height <= budget) {
+            const auto w = visible.width, h = visible.height;
+            const double delta = double(w) - h;
+            const auto margin = static_cast<unsigned>((std::sqrt(delta * delta + 4.0 * budget) - w - h) / 2);
+            const auto side = native ? detailMaxSide : limit;
+            ImageRegion band{0, 0, std::min({width, side, w + std::min(margin, w / 2)}), 0};
+            // Outward rounding changes the visible span by a pixel. Keep the
+            // stride stable so vertical renewals can copy the overlapping rows.
+            if (native && band.width < width && band.width >= w + 4) band.width -= band.width % 4;
+            band.height = std::min({height, side, static_cast<unsigned>(budget / band.width)});
+            if (native) {
+                auto origin = visible;
+                if (previous) {
+                    origin.x = std::min(previous->x, width - w);
+                    origin.y = std::min(previous->y, height - h);
+                }
+                auto placed = panAhead(band, origin, origin, width, height);
+                if (!placed.contains(visible)) placed = panAhead(band, visible, visible, width, height);
+                return {placed, band.width, band.height};
+            }
+            // Never expand a scaled crop beyond the native scratch budget.
+            // A reversal can reuse the preceding screen-density texture.
+            const double density = std::min(1.0, scale * detailHeadroom);
+            const auto outW = static_cast<unsigned>(std::ceil(band.width * density));
+            const auto outH = static_cast<unsigned>(std::ceil(band.height * density));
+            if (!fallback.native() && fitsDetail(outW, outH, pixels))
+                return {panAhead(band, visible, previous.value_or(visible), width, height), outW, outH};
+        }
+    }
+    const auto last = grab ? visible : previous.value_or(visible);
+    for (unsigned margin = extra; margin; margin /= 2) {
+        area.height = std::min(height, visible.height + margin);
+        if (!fitsDetail(area.width, area.height, pixels)) continue;
+        area = panAhead(area, visible, last, width, height);
+        return {area, area.width, area.height};
+    }
+    const double density = std::min(1.0, scale * detailHeadroom);
+    for (unsigned margin = extra; margin; margin /= 2) {
+        area.height = std::min(height, visible.height + margin);
+        if (std::uint64_t{area.width} * area.height > nativeRegionByteLimit / 4) continue;
+        const auto w = static_cast<unsigned>(std::ceil(area.width * density));
+        const auto h = static_cast<unsigned>(std::ceil(area.height * density));
+        if (!fitsDetail(w, h, pixels) || fallback.native()) continue;
+        area = panAhead(area, visible, last, width, height);
+        return {area, w, h};
+    }
+    return fallback;
+}
+
+// Predict the next displayed positions, never past the current plan.
+// Leave some margin for a reversal instead of always demanding the full crop.
+inline void extendPanLead(ImageRegion& target, ImageRegion previous, ImageRegion area,
+                          unsigned steps, unsigned divisor) {
+    const auto extend = [=](unsigned& pos, unsigned& span, unsigned last, unsigned low, unsigned size) {
+        const auto delta = std::max(pos, last) - std::min(pos, last);
+        const auto room = pos < last ? pos - low : low + size - pos - span;
+        const auto lead = std::min(room / divisor, steps * delta);
+        if (pos < last) pos -= lead;
+        span += lead;
+    };
+    extend(target.x, target.width, previous.x, area.x, area.width);
+    extend(target.y, target.height, previous.y, area.y, area.height);
+}
+
+// Start the next band before its leading edge enters the viewport. A small
+// change in the rounded viewport height must not reset the prediction.
+inline DetailRegion readingNeed(DetailRegion plan, ImageRegion visible, const std::optional<ImageRegion>& previous,
+                                bool grab) {
+    const auto& area = plan.source;
+    if (!area.contains(visible)) return plan;
+    if (grab && previous) {
+        auto last = *previous;
+        // A native row cache can extend vertically in place. Speculating on
+        // columns would evict those same rows just before a horizontal reversal.
+        if (plan.native()) last.x = visible.x;
+        extendPanLead(visible, last, area, plan.native() ? 2 : 3, 2);
+    } else if (previous && previous->y != visible.y) {
+        const bool up = previous->y > visible.y;
+        const auto space = up ? visible.y - area.y : area.y + area.height - visible.y - visible.height;
+        const auto lead = std::min(space / 2, visible.height / 2);
+        if (up) visible.y -= lead;
+        visible.height += lead;
+    }
+    return {visible, scaledSamples(visible.width, area.width, plan.width),
+                     scaledSamples(visible.height, area.height, plan.height)};
+}
+
 struct DetailPlanFlags {
     bool svg{}, scaledPan{}, moving{}, nativePan{}, ippStill{}, dragging{};
 };
@@ -198,20 +299,7 @@ inline DetailRegion neededDetail(DetailRegion requested, ImageRegion visible,
     if (previous) {
         if (flags.ippStill && flags.dragging && (needed.native() || flags.scaledPan)) {
             // Range decoding needs more lead than copying retained planes.
-            const auto extend = [scaled = flags.scaledPan](unsigned& start, unsigned& span, unsigned last,
-                                                           unsigned low, unsigned high) {
-                const unsigned steps = scaled ? 6 : 2;
-                const unsigned divisor = scaled ? 2 : 4;
-                if (start < last) {
-                    const auto extra = std::min((start - low) / divisor, (last - start) * steps);
-                    start -= extra;
-                    span += extra;
-                } else if (start > last) {
-                    span += std::min((high - start - span) / divisor, (start - last) * steps);
-                }
-            };
-            extend(target.x, target.width, previous->x, area.x, area.x + area.width);
-            extend(target.y, target.height, previous->y, area.y, area.y + area.height);
+            extendPanLead(target, *previous, area, flags.scaledPan ? 6 : 2, flags.scaledPan ? 2 : 4);
             needed.width = target.width;
             needed.height = target.height;
         } else if (previous->width == visible.width && previous->height == visible.height) {

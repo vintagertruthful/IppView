@@ -46,6 +46,11 @@ struct IppViewStreamImage {
     int jpeg_quick_only;
     int jpeg_direct_preview;
     int jpeg_mapped_color;
+    int jpeg_thumbnail;
+    int jpeg_progressive;
+    unsigned jpeg_full_limit;
+    int (*jpeg_lock_large)(void*);
+    void* (*jpeg_open_store)(void*, uint64_t bytes);
     int (*jpeg_start_cmyk)(void*, const uint8_t*, unsigned);
     int (*jpeg_convert_cmyk)(void*, uint8_t*, unsigned, int, int);
     struct IppViewJpegTiming* jpeg_timing;

@@ -947,7 +947,8 @@ void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
     }
     // Only a fresh file, folder or archive open can start a chapter. Paging,
     // reloads and leaving a chapter must respect the user's current mode.
-    const bool startChapter = prefs_.defaultWebtoon && offerProgress_ && readingCheckPending_ &&
+    const bool landscapeDesign = image_.photoshopInfo.version && image_.height <= image_.width && !wholeChapter_;
+    const bool startChapter = !landscapeDesign && prefs_.defaultWebtoon && offerProgress_ && readingCheckPending_ &&
         !slideshow_ && !compare_.bitmap && !picks_.filtered && !pendingBrowseSteps_ &&
         (scanning_ || collectionSize() > 1) && canStartWebtoon();
     if (hasImage()) {

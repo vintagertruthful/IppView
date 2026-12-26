@@ -40,13 +40,17 @@ public:
                      bool requireSelectedPage = false);
     bool reorder(const std::vector<std::filesystem::path>& files, const ArchiveImage& archive);
     bool applyPixels(Renderer& renderer);
-    void resize(Point canvas, float width, bool keepCenter = false);
+    // For per-page zoom the layout unit is the displayed width of a 1000 px source.
+    static constexpr float referenceWidth = 1000;
+    void resize(Point canvas, float width, bool keepCenter, bool relative);
     void scroll(double offset);
     void jump(int step);
     void pan(float delta);
     double limit() const { return std::max(0.0, total_ * width_ - canvas_.y); }
     double offset() const { return offset_; }
-    float width() const { return width_; }
+    float pageWidth(size_t rank) const;
+    float layoutWidth() const { return width_; }
+    float width() const { return ready() ? pageWidth(selected()) : width_; }
     unsigned nativeWidth() const { return ready() ? atRank(selected()).source.width : 0; }
     size_t size() const { return order_.size(); }
     size_t selected() const;
@@ -61,7 +65,7 @@ public:
     const std::filesystem::path& path() const { return atRank(selected()).source.path; }
     ArchiveImage archivePage() const { return ready() ? atRank(selected()).archive : ArchiveImage{}; }
     std::wstring label() const;
-    void collect(Renderer& renderer, std::vector<ReadingTileDraw>& draw);
+    void collect(Renderer& renderer, std::vector<ReadingTileDraw>& draw, bool limitedCpu);
 
 private:
     struct Chapter;
@@ -82,6 +86,7 @@ private:
     struct Tile {
         size_t page{};
         unsigned y{}, height{}, width{}, outputHeight{};
+        unsigned x{}, sourceWidth{};
         bool operator==(const Tile&) const = default;
         std::uint64_t bytes() const { return static_cast<std::uint64_t>(width) * outputHeight * 4 + 16 * 1024; }
     };
@@ -97,6 +102,13 @@ private:
     struct TileResult {
         PixelBuffer pixels;
         bool reused{};
+        PhotoshopSource photoshopSource{};
+        bool photoshopWhiteMatte{};
+        void rememberSource(Page& page) const {
+            if (photoshopSource == PhotoshopSource::None) return;
+            page.source.photoshopSource = photoshopSource;
+            page.source.photoshopWhiteMatte = photoshopWhiteMatte;
+        }
     };
     struct CachedTile {
         Tile tile;
@@ -104,13 +116,14 @@ private:
         bool reservedForReturn{};
     };
     static std::vector<Page> measure(const LayoutRequest& request, const std::atomic<std::uint64_t>& latest);
-    static PixelBuffer decodeTile(const TileRequest& request, const std::atomic<std::uint64_t>& latest);
+    static TileResult decodeTile(const TileRequest& request, const std::atomic<std::uint64_t>& latest);
     size_t pageAt(double position) const;
     const Page& atRank(size_t rank) const { return pages_[order_[rank]]; }
     double top(size_t rank) const { return rank ? atRank(rank - 1).end : 0.0; }
+    float pageLeft(size_t rank) const;
     void updateHeights();
     void setOffset(double offset);
-    void trimTiles(std::uint64_t reserved, unsigned bucket);
+    void trimTiles(std::uint64_t reserved);
 
     LatestWorker<LayoutRequest, std::vector<Page>> layouts_;
     LatestWorker<TileRequest, TileResult> pixels_;
@@ -128,7 +141,9 @@ private:
     Point canvas_{};
     double total_{}, offset_{};
     float width_{}, horizontal_{};
+    bool relative_{};
     int direction_{1};
+    double scrollStep_{};
     bool active_{}, autoExif_{}, embeddedIcc_{};
 };
 

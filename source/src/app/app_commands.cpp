@@ -47,9 +47,9 @@ bool App::checked(Command id) const {
     case TogglePick: return currentPicked();
     case PickedOnly: return picks_.filtered;
     case InspectPixel: return pixelTip_ != nullptr;
-    case Fit: return inWebtoon() ? !webtoonWidth_ && prefs_.readingWidth == ReadingWidth::Fit :
+    case Fit: return inWebtoon() ? !webtoonWidth_ && view_.readingWidth == ReadingWidth::Fit :
                                       mode == ZoomMode::Fit;
-    case Actual: return inWebtoon() ? webtoonWidth_ == activeWebtoonPageWidth() : mode == ZoomMode::Actual;
+    case Actual: return inWebtoon() ? webtoon_->width() == activeWebtoonPageWidth() : mode == ZoomMode::Actual;
     case FitWidth: return !inWebtoon() && mode == ZoomMode::Width;
     case LongImageReading: case WebtoonReading: return readingChecked(id, reading(), inWebtoon());
     case ReadingLock: return readingLocked_;
@@ -403,9 +403,15 @@ void App::command(Command id) {
     case ReadingComfortable: setReadingWidth(ReadingWidth::Comfortable); break;
     case ReadingWide: setReadingWidth(ReadingWidth::Wide); break;
     case ReadingFit: setReadingWidth(ReadingWidth::Fit); break;
+    case ReadingActual: setReadingWidth(ReadingWidth::Actual); break;
+    case ReadingPercent: setReadingWidth(ReadingWidth::Percent); break;
+    case ReadingPixels: setReadingWidth(ReadingWidth::Pixels); break;
+    case ReadingWindowPercent: setReadingWidth(ReadingWidth::WindowPercent); break;
+    case ReadingSaveDefault: saveReadingWidth(); break;
+    case ReadingRestoreDefault: setReadingWidth(prefs_.readingWidth); break;
     case ReadingLock:
         if (reading() && hasImage()) {
-            if (inWebtoon() && !readingLocked_) webtoonWidth_ = webtoon_->width();
+            if (inWebtoon() && !readingLocked_) webtoonWidth_ = webtoon_->layoutWidth();
             if (!inWebtoon() && !readingLocked_) view_.readingScale = view_.scale(size, imageSize());
             readingLocked_ = !readingLocked_;
             layoutReadingHint();
@@ -467,7 +473,7 @@ void App::command(Command id) {
             applySettings();
         }
         break;
-    case Options: openSettings(); break;
+    case Options: openSettings(updates_.hasBadge() && prefs_.autoUpdateCheck); break;
     case CaptionMore: {
         RECT button{};
         if (IsWindowVisible(captionMore_) && GetWindowRect(captionMore_, &button))
@@ -581,6 +587,14 @@ void App::compareSdr(UINT key) {
 
 bool App::key(const MSG& message) {
     if (message.hwnd == zoomInput_) return false;
+    const auto notice = updateBubble_.handle();
+    if (notice && IsChild(notice, message.hwnd)) {
+        if (message.wParam == VK_ESCAPE || message.wParam == VK_RETURN) {
+            SendMessageW(message.hwnd, message.message, message.wParam, message.lParam);
+            return true;
+        }
+        return false;
+    }
     if (message.hwnd != window && !IsChild(window, message.hwnd) &&
         message.hwnd != outsideTitle_ && !IsChild(outsideTitle_, message.hwnd) &&
         (!readingPopup_ || (message.hwnd != readingPopup_ && !IsChild(readingPopup_, message.hwnd))) &&

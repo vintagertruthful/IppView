@@ -43,6 +43,8 @@ LaunchOptions parseLaunchOptions(std::span<const wchar_t* const> arguments) {
         else if (argument == L"--detail") result.smoke.detail = true;
         else if (argument == L"--smoke-4k") result.smoke.fourK = true;
         else if (argument == L"--smoke-hold") result.smoke.hold = true;
+        else if (argument == L"--smoke-update") result.smoke.update = SmokeUpdate::Available;
+        else if (argument == L"--smoke-update=timeout") result.smoke.update = SmokeUpdate::Timeout;
         else if (key == L"--smoke-detail-bgra") result.smoke.detailBgra = value;
         else if (argument == L"--smoke-wait-for-drop") result.smoke.waitForDrop = true;
         else if (!argument.starts_with(L"--")) result.paths.emplace_back(argument);

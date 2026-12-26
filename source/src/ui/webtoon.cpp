@@ -50,7 +50,7 @@ WebtoonProgress Webtoon::progress() const {
 Webtoon::Webtoon(HWND window, UINT layoutReady, UINT pixelsReady)
     : layouts_(window, layoutReady, measure), pixels_(window, pixelsReady,
         [](const TileRequest& request, const std::atomic<std::uint64_t>& latest) {
-            if (!request.revalidate) return TileResult{decodeTile(request, latest)};
+            if (!request.revalidate) return decodeTile(request, latest);
             // Returning to a previously evicted region must still check its source off the UI thread.
             const bool unchanged = currentPage(request.source, request.archive);
             if (!unchanged && request.archive && latest.load() == request.generation)
@@ -86,7 +86,9 @@ void Webtoon::reset() {
     startIndex_.reset();
     total_ = offset_ = 0;
     horizontal_ = width_ = 0;
+    relative_ = false;
     direction_ = 1;
+    scrollStep_ = 0;
     active_ = false;
 }
 
@@ -202,13 +204,14 @@ std::vector<Webtoon::Page> Webtoon::measure(const LayoutRequest& request, const 
         const bool whole = usesWebtoonRaster(s.decoder);
         const Tile sample = whole ? Tile{id, 0, 1, std::min(3072u, s.width), 1} :
             Tile{id, 0, s.height, std::min(96u, s.width), std::min(96u, s.height)};
-        auto pixels = decodeTile({s, sample, request.autoExif, request.embeddedIcc, request.generation,
+        auto result = decodeTile({s, sample, request.autoExif, request.embeddedIcc, request.generation,
                                   page.archive, request.chapter}, latest);
         if (cancelled() || c.status != ArchiveStatus::Ok) return {};
-        if (pixels.bgra.empty()) {
+        if (result.pixels.bgra.empty()) {
             page.damaged = true;
             ++c.damaged;
         } else {
+            result.rememberSource(page);
             page.verified = true;
             ++c.verified;
         }
@@ -289,12 +292,13 @@ void Webtoon::updateHeights() {
     total_ = 0;
     for (const auto id : order_) {
         auto& page = pages_[id];
-        total_ += page.source.width ? static_cast<double>(page.source.height) / page.source.width : 1.25;
+        const double unit = relative_ ? referenceWidth : static_cast<double>(page.source.width);
+        total_ += page.source.width ? page.source.height / unit : 1.25;
         page.end = total_;
     }
 }
 
-PixelBuffer Webtoon::decodeTile(const TileRequest& request, const std::atomic<std::uint64_t>& latest) {
+Webtoon::TileResult Webtoon::decodeTile(const TileRequest& request, const std::atomic<std::uint64_t>& latest) {
     const auto& source = request.source;
     const auto& tile = request.tile;
     auto& c = *request.chapter;
@@ -335,6 +339,8 @@ PixelBuffer Webtoon::decodeTile(const TileRequest& request, const std::atomic<st
         }
         region = c.header;
         region.archiveData = c.bytes;
+        region.photoshopSource = source.photoshopSource;
+        region.photoshopWhiteMatte = source.photoshopWhiteMatte;
     }
     if (cancelled()) return {};
     if (whole) {
@@ -353,7 +359,8 @@ PixelBuffer Webtoon::decodeTile(const TileRequest& request, const std::atomic<st
             c.rasters.push_back({tile.page, region.memorySource});
             if (request.archive) c.bytes.reset();
         }
-    } else if (tile.height == source.height) {
+    } else if (tile.height == source.height &&
+               (source.decoder == RegionDecoder::Png || source.decoder == RegionDecoder::Jpeg)) {
         DecodeRequest preview{.path = source.path, .maxWidth = tile.width, .maxHeight = tile.outputHeight,
             .generation = request.generation, .autoExif = request.autoExif, .cachePngRows = false,
             .embeddedIcc = request.embeddedIcc, .archive = request.archive,
@@ -362,15 +369,15 @@ PixelBuffer Webtoon::decodeTile(const TileRequest& request, const std::atomic<st
         auto result = decode(preview, latest);
         if (result.image.width != source.width || result.image.height != source.height ||
             result.image.animationFrames > 1 || stale()) return {};
-        return std::move(result.image.preview);
+        return {std::move(result.image.preview)};
     }
-    region.region = {0, tile.y, source.width, tile.height};
+    region.region = {tile.x, tile.y, tile.sourceWidth ? tile.sourceWidth : source.width, tile.height};
     region.outputWidth = tile.width;
     region.outputHeight = tile.outputHeight;
     region.generation = request.generation;
     auto result = readImageRegion(region, latest);
     if (stale()) return {};
-    return std::move(result.pixels);
+    return {std::move(result.pixels), false, result.photoshopSource, result.photoshopWhiteMatte};
 }
 
 bool Webtoon::applyPixels(Renderer& renderer) {
@@ -394,6 +401,7 @@ bool Webtoon::applyPixels(Renderer& renderer) {
         if (!page.damaged) ++chapter_->damaged;
         page.damaged = true;
     } else if (!page.verified) {
+        result->second.rememberSource(page);
         page.verified = true;
         ++chapter_->verified;
     }
@@ -401,9 +409,32 @@ bool Webtoon::applyPixels(Renderer& renderer) {
     return true;
 }
 
-void Webtoon::resize(Point canvas, float width, bool keepCenter) {
+float Webtoon::pageWidth(size_t rank) const {
+    const auto native = atRank(rank).source.width;
+    return relative_ && native ? static_cast<float>(static_cast<double>(native) * width_ / referenceWidth) : width_;
+}
+
+float Webtoon::pageLeft(size_t rank) const {
+    const float center = (canvas_.x - pageWidth(rank)) / 2;
+    const float limit = std::max(0.0f, -center);
+    return std::round(center + std::clamp(horizontal_, -limit, limit));
+}
+
+void Webtoon::resize(Point canvas, float width, bool keepCenter, bool relative) {
     const bool atEnd = canvas_.y != canvas.y && limit() > 0 && offset_ >= limit();
-    const auto position = width_ > 0 ? (offset_ + (keepCenter ? canvas_.y / 2 : 0)) / width_ : 0.0;
+    auto position = width_ > 0 ? (offset_ + (keepCenter ? canvas_.y / 2 : 0)) / width_ : 0.0;
+    if (relative_ != relative) {
+        relative_ = relative;
+        // The cumulative page heights change when switching between a fixed
+        // width and a zoom percentage. Keep the same row of the same page.
+        if (ready()) {
+            const auto rank = pageAt(position);
+            const auto span = atRank(rank).end - top(rank);
+            const auto fraction = span > 0 ? (position - top(rank)) / span : 0;
+            updateHeights();
+            position = top(rank) + fraction * (atRank(rank).end - top(rank));
+        }
+    }
     canvas_ = canvas;
     width_ = std::max(1.0f, width);
     if (startIndex_) {
@@ -430,7 +461,10 @@ std::optional<WebtoonPosition> Webtoon::position(size_t rank) const {
     if (page.damaged || !page.source.width || page.end <= top(rank)) return {};
     const auto at = (offset_ + (jumpPage_ ? 0.0 : canvas_.y * 0.5)) / width_;
     const auto y = std::clamp((at - top(rank)) / (page.end - top(rank)), 0.0, 1.0);
-    return WebtoonPosition{page.source, page.archive, 0.5 - horizontal_ / width_, y, jumpPage_.has_value()};
+    const auto width = pageWidth(rank);
+    const auto limit = std::max(0.0f, (width - canvas_.x) / 2);
+    const double x = 0.5 - std::clamp(horizontal_, -limit, limit) / width;
+    return WebtoonPosition{page.source, page.archive, x, y, jumpPage_.has_value()};
 }
 
 bool Webtoon::restore(size_t rank, double x, double y, bool jumped) {
@@ -439,9 +473,9 @@ bool Webtoon::restore(size_t rank, double x, double y, bool jumped) {
     startIndex_.reset();
     if (jumped) jumpPage_ = rank;
     else jumpPage_.reset();
-    horizontal_ = static_cast<float>((0.5 - x) * width_);
-    pan(0);
     setOffset((top(rank) + y * (atRank(rank).end - top(rank))) * width_ - (jumped ? 0.0 : canvas_.y * 0.5));
+    horizontal_ = static_cast<float>((0.5 - x) * pageWidth(rank));
+    pan(0);
     return true;
 }
 
@@ -455,7 +489,10 @@ std::wstring Webtoon::label() const {
 
 void Webtoon::setOffset(double offset) {
     const auto next = std::clamp(offset, 0.0, limit());
-    if (next != offset_) direction_ = next < offset_ ? -1 : 1;
+    if (next != offset_) {
+        direction_ = next < offset_ ? -1 : 1;
+        scrollStep_ = std::abs(next - offset_);
+    }
     offset_ = next;
 }
 
@@ -478,7 +515,7 @@ void Webtoon::jump(int step) {
 }
 
 void Webtoon::pan(float delta) {
-    const float overflow = std::max(0.0f, (width_ - canvas_.x) / 2);
+    const float overflow = std::max(0.0f, (width() - canvas_.x) / 2);
     horizontal_ = std::clamp(horizontal_ + delta, -overflow, overflow);
 }
 
@@ -489,9 +526,9 @@ std::optional<WebtoonVisionPage> Webtoon::visionPage(std::optional<size_t> reque
     const auto& page = atRank(index);
     const auto& source = page.source;
     if (page.damaged || !source.width || !source.height) return {};
-    const float left = std::round((canvas_.x - width_) / 2 + horizontal_);
+    const float left = pageLeft(index);
     const float upper = static_cast<float>(top(index) * width_ - offset_);
-    const Rect target{left, upper, left + std::max(1.0f, std::round(width_)),
+    const Rect target{left, upper, left + std::max(1.0f, std::round(pageWidth(index))),
                       static_cast<float>(page.end * width_ - offset_)};
     const auto range = [](float first, float last, float start, float size, unsigned extent) {
         if (size <= 0) return std::pair{0u, 0u};
@@ -513,7 +550,7 @@ std::optional<WebtoonVisionPage> Webtoon::visionPageAt(Point point) const {
     return page;
 }
 
-void Webtoon::trimTiles(std::uint64_t reserved, unsigned bucket) {
+void Webtoon::trimTiles(std::uint64_t reserved) {
     // Account for the whole plan first, including uploads that have not finished.
     // Keep up to two extra textures for reversals, never extending the read-ahead range.
     auto idle = std::partition(cache_.begin(), cache_.end(), [&](const CachedTile& entry) {
@@ -525,8 +562,7 @@ void Webtoon::trimTiles(std::uint64_t reserved, unsigned bucket) {
     for (auto it = idle; it != cache_.end() && keep - idle < 2; ++it) {
         const auto& tile = it->tile;
         const auto bytes = tile.bytes();
-        if (!it->bitmap || tile.width != std::min(pages_[tile.page].source.width, bucket) ||
-            reserved + extra + bytes > textureBudget || extra + bytes > 2ull * tileByteLimit) continue;
+        if (!it->bitmap || reserved + extra + bytes > textureBudget || extra + bytes > 2ull * tileByteLimit) continue;
         extra += bytes;
         it->reservedForReturn = true;
         if (keep != it) *keep = std::move(*it);
@@ -537,21 +573,21 @@ void Webtoon::trimTiles(std::uint64_t reserved, unsigned bucket) {
     cache_.erase(keep, cache_.end());
 }
 
-void Webtoon::collect(Renderer& renderer, std::vector<ReadingTileDraw>& draw) {
+void Webtoon::collect(Renderer& renderer, std::vector<ReadingTileDraw>& draw, bool limitedCpu) {
     draw.clear();
     plan_.clear();
     if (!ready() || canvas_.x <= 0 || canvas_.y <= 0) return;
     const auto first = pageAt(offset_ / width_);
     const auto last = pageAt((offset_ + canvas_.y) / width_);
-    const float left = std::round((canvas_.x - width_) / 2 + horizontal_);
-    const float right = left + std::max(1.0f, std::round(width_));
-    const unsigned bucket = static_cast<unsigned>(std::clamp(std::ceil(width_ / 128) * 128, 128.0f, 3072.0f));
     const unsigned bitmapLimit = renderer.bitmapLimit();
     if (!bitmapLimit) return;
     std::uint64_t reserved{};
     const auto visit = [&](size_t index, double from, double to, bool visible) {
         const auto& page = atRank(index);
         const auto& source = page.source;
+        const float displayWidth = pageWidth(index);
+        const float left = pageLeft(index);
+        const float right = left + std::max(1.0f, std::round(displayWidth));
         const double y = top(index) * width_ - offset_;
         const double end = page.end * width_ - offset_;
         if (!source.width || page.damaged) {
@@ -559,20 +595,38 @@ void Webtoon::collect(Renderer& renderer, std::vector<ReadingTileDraw>& draw) {
                 static_cast<float>(std::round(end))}, nullptr, true});
             return;
         }
-        const double scale = static_cast<double>(width_) / source.width;
-        const unsigned rasterWidth = std::min({source.width, bucket, bitmapLimit});
+        const double scale = static_cast<double>(displayWidth) / source.width;
+        const bool document = source.decoder == RegionDecoder::Photoshop;
+        const auto bucket = static_cast<unsigned>(std::max(128.0f, std::ceil(displayWidth / 128) * 128));
+        // A wide document can span many screens. Tile in both axes and retain
+        // native detail at 1:1 without reserving textures for offscreen columns.
+        const double screenPixels = static_cast<double>(canvas_.x) * canvas_.y;
+        const auto budgetWidth = static_cast<unsigned>(std::clamp(std::ceil(displayWidth * std::sqrt(
+            (textureBudget / 8.0) / screenPixels)), 1.0, static_cast<double>(bucket)));
+        const unsigned rasterWidth = document ? std::min(source.width, budgetWidth) :
+            std::min({source.width, bucket, bitmapLimit, 3072u});
         const double density = static_cast<double>(rasterWidth) / source.width;
-        const unsigned tileRows = std::min({2048u, bitmapLimit, tileByteLimit / 4 / rasterWidth});
+        const bool split = document && rasterWidth > std::min(bitmapLimit, 3072u);
+        const unsigned edge = std::min(bitmapLimit, 768u);
+        const unsigned columns = split ? static_cast<unsigned>(std::floor(edge / density)) : source.width;
+        const unsigned tileRows = split ? edge : std::min({2048u, bitmapLimit, tileByteLimit / 4 / rasterWidth});
         const unsigned rows = static_cast<unsigned>(std::min<double>(source.height, std::floor(tileRows / density)));
         if (to <= y || from >= end) return;
+        const double horizontalScale = static_cast<double>(right - left) / source.width;
+        const unsigned firstColumn = static_cast<unsigned>(std::max(0.0, -left / horizontalScale)) / columns * columns;
+        const unsigned lastColumn = static_cast<unsigned>(std::clamp(std::ceil((canvas_.x - left) / horizontalScale),
+                                                                      0.0, static_cast<double>(source.width)));
         const unsigned start = static_cast<unsigned>(std::max(0.0, std::floor((from - y) / scale))) / rows * rows;
-        const auto append = [&](unsigned row) {
+        const auto append = [&](unsigned row, unsigned x) {
             const unsigned height = std::min(rows, source.height - row);
             const bool cachedPage = usesWebtoonRaster(source.decoder);
             const auto scaled = cachedPage ? webtoonRasterRow(row + height, source.width, rasterWidth) -
                 webtoonRasterRow(row, source.width, rasterWidth) : static_cast<unsigned>(std::lround(height * density));
             const unsigned rasterHeight = std::clamp(scaled, 1u, tileRows);
-            const Tile tile{order_[index], row, height, rasterWidth, rasterHeight};
+            const unsigned width = std::min(columns, source.width - x);
+            const unsigned outputWidth = split ? std::max(1u, static_cast<unsigned>(std::lround(width * density))) :
+                rasterWidth;
+            const Tile tile{order_[index], row, height, outputWidth, rasterHeight, x, width};
             if (!visible && std::ranges::find(plan_, tile) != plan_.end()) return;
             const CachedTile* existing{};
             if (reserved + tile.bytes() <= textureBudget) {
@@ -585,7 +639,9 @@ void Webtoon::collect(Renderer& renderer, std::vector<ReadingTileDraw>& draw) {
                 const float tileTop = static_cast<float>(std::round(y + row * scale));
                 const float tileBottom = static_cast<float>(std::round(row + height == source.height ?
                     end : y + (row + height) * scale));
-                draw.push_back({{left, tileTop, right, tileBottom}, existing ? existing->bitmap.Get() : nullptr,
+                const float tileLeft = left + static_cast<float>(std::round(x * horizontalScale));
+                const float tileRight = left + static_cast<float>(std::round((x + width) * horizontalScale));
+                draw.push_back({{tileLeft, tileTop, tileRight, tileBottom}, existing ? existing->bitmap.Get() : nullptr,
                     existing && !existing->bitmap});
             }
         };
@@ -594,30 +650,34 @@ void Webtoon::collect(Renderer& renderer, std::vector<ReadingTileDraw>& draw) {
         if (start >= lastRow) return;
         if (!visible && from < 0) {
             for (unsigned row = (lastRow - 1) / rows * rows;; row -= rows) {
-                append(row);
+                for (unsigned x = firstColumn; x < lastColumn; x += columns) append(row, x);
                 if (row <= start || reserved >= textureBudget - tileByteLimit) break;
             }
         } else {
             for (unsigned row = start; row < lastRow; row += rows) {
-                append(row);
+                for (unsigned x = firstColumn; x < lastColumn; x += columns) append(row, x);
                 if (!visible && reserved >= textureBudget - tileByteLimit) break;
             }
         }
     };
     for (size_t index = first; index <= last; ++index) visit(index, 0, canvas_.y, true);
     const auto visibleCount = plan_.size();
-    const double margin = canvas_.y * 1.5;
+    // Reserve visible tiles first. Spend the rest in the scrolling direction,
+    // keeping a short return path without heating both sides of the chapter.
+    const double ahead = limitedCpu ? canvas_.y * .75 :
+        canvas_.y + std::min<double>(canvas_.y, scrollStep_ * 8);
+    const double behind = canvas_.y * (limitedCpu ? .25 : .5);
     const auto before = [&] {
         const auto bound = first > 2 ? first - 2 : 0;
-        for (size_t i = first + 1; i > bound;) { --i; visit(i, -margin, 0, false); }
+        for (size_t i = first + 1; i > bound;) { --i; visit(i, -(direction_ < 0 ? ahead : behind), 0, false); }
     };
     const auto after = [&] {
         const auto bound = std::min(last + 4, size());
-        for (size_t i = last; i < bound; ++i) visit(i, canvas_.y, canvas_.y + margin, false);
+        for (size_t i = last; i < bound; ++i) visit(i, canvas_.y, canvas_.y + (direction_ < 0 ? behind : ahead), false);
     };
     if (direction_ < 0) { before(); after(); }
     else { after(); before(); }
-    trimTiles(reserved, std::min(bucket, bitmapLimit));
+    trimTiles(reserved);
     const auto missing = std::ranges::find_if(plan_, [&](const Tile& tile) {
         const auto found = std::ranges::find(cache_, tile, &CachedTile::tile);
         return found == cache_.end() || found->reservedForReturn;

@@ -120,6 +120,8 @@ void App::onTimer(UINT_PTR id) {
     }
     if (id == compareTimer) { checkCompare(); return; }
     switch (id) {
+    case updateStartupTimer: scheduleUpdateCheck(); break;
+    case updatePollTimer: updateTick(); break;
     case startupTransitionTimer: {
         KillTimer(window, id);
         const BOOL disabled = FALSE;
@@ -196,6 +198,10 @@ LRESULT CALLBACK App::mainProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 
 LRESULT App::appMessage(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
+    case updateBubbleClick:
+        if (updateBubble_.handle() && reinterpret_cast<HWND>(lp) == updateBubble_.handle())
+            chooseUpdateBubble(static_cast<BubbleChoice>(wp));
+        return 0;
     case readingPaintReady:
         readingPaintQueued_ = false;
         if (readingExpanded_) presentReadingOverlay(readingActivePanel_, readingBodyAlpha_);
@@ -532,6 +538,7 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE:
+        if (updates_.applying() && updates_.busy()) return 0;
         if (!editor_.confirmClose()) return 0;
         flushProgress();
         saveViewerPlacement();
@@ -646,10 +653,11 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         }
         // During capture the edge buttons stay hidden. Keep the last point
         // for mouseUp without hit-testing the chrome at mouse polling speed.
-        if (self->dragging_ && !self->reading() && !self->readingActivePanel_) {
+        if ((self->dragging_ && !self->reading() && !self->readingActivePanel_) ||
+            ((self->dragging_ || self->readingGrab_) && !self->seeking_ && self->isPhotoshopReading())) {
             self->edgePointer_ = point;
             self->setToolHover(nullptr);
-            self->mouseMove(point);
+            if (!self->dragReadingScrollbar(point)) self->mouseMove(point);
             return 0;
         }
         const auto before = self->readingScrollbar();
@@ -668,18 +676,24 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         self->mouseMove(point);
         return 0;
     }
-    case WM_MOUSELEAVE:
+    case WM_MOUSELEAVE: {
         self->trackingCanvas_ = false;
+        const auto scrollbar = self->readingScrollbar();
         self->updateEdgePointer(std::nullopt);
         if (self->readingActivePanel_) self->updateReadingUi();
-        if (self->reading()) self->invalidateCanvas();
+        // Capture can deliver a leave for every move outside the client.
+        // Only a change to the hover highlight needs an extra paint.
+        if (scrollbar && scrollbar->active && !self->readingGrab_) self->invalidateCanvas();
         return 0;
+    }
     case WM_LBUTTONUP:
         if (self->visionCropStart_) { self->finishVisionCrop(point); return 0; }
         if (self->visionSelecting_) { self->visionSelecting_ = false; ReleaseCapture(); return 0; }
+        if (self->readingGrab_ && self->isPhotoshopReading()) self->dragReadingScrollbar(point);
         if (!self->releaseReadingScrollbar() && !self->releaseEdge(point)) {
             // The last move can be coalesced or still queued when the button is released.
-            if (self->dragging_ && !self->seeking_ && !self->reading()) self->mouseMove(point);
+            if (self->dragging_ && !self->seeking_ && (!self->reading() || self->isPhotoshopReading()))
+                self->mouseMove(point);
             self->mouseUp();
         }
         return 0;

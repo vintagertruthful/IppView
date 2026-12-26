@@ -764,12 +764,16 @@ static LRESULT CALLBACK paintCornerStroke(int code, WPARAM wp, LPARAM lp) {
 }
 
 void initializeWindowChrome(HWND mainWindow, bool forceLegacy) {
-    static const auto dialogHook = SetWindowsHookExW(WH_CALLWNDPROC, dialogCornersHook, nullptr, GetCurrentThreadId());
-    (void)dialogHook;
     legacyChrome = forceLegacy || windows10BaselineForced() ||
         FAILED(DwmSetWindowAttribute(mainWindow, DWMWA_WINDOW_CORNER_PREFERENCE,
                                      &chromeWindowCorner, sizeof(chromeWindowCorner)));
-    if (!legacyChrome) return;
+    // Applying a window region to a system dialog can force a classic caption.
+    // Only DWM may round native frames. Custom captions apply their own region below.
+    if (!legacyChrome) {
+        static const auto dialogHook = SetWindowsHookExW(WH_CALLWNDPROC, dialogCornersHook, nullptr, GetCurrentThreadId());
+        (void)dialogHook;
+        return;
+    }
     static const auto strokeHook = SetWindowsHookExW(WH_CALLWNDPROCRET, paintCornerStroke, nullptr, GetCurrentThreadId());
     (void)strokeHook;
     // Keep sizing and system commands, while reserving caption painting for the viewer.
@@ -1082,8 +1086,7 @@ void styleChromeWindow(HWND window, COLORREF chrome, bool dark, bool highContras
             SetWindowPos(window, nullptr, 0, 0, 0, 0,
                          SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        if (legacyChrome) setRoundedWindowRegion(window, rounded, ui::windowCornerDiameter);
-        else {
+        if (!legacyChrome) {
             DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkCaption, sizeof(darkCaption));
             DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &background, sizeof(background));
             DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &foreground, sizeof(foreground));

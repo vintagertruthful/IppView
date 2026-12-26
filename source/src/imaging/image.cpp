@@ -53,6 +53,7 @@
 #ifdef IPPVIEW_STREAM_CODECS
 #include <compressapi.h>
 #include "jpeg_gain_map.h"
+#include "large_decode.h"
 #ifdef IPPVIEW_IPPSTILL_HDR
 #include "heif_gain_map.h"
 #endif
@@ -625,6 +626,24 @@ FILE* openArchiveReader(const ArchiveTempImage& temp) {
     return raw;
 }
 
+enum class JpegWork { Bounded, Thumbnail, Display, FullSize };
+
+WinHandle jpegCoefficientFile(std::uint64_t bytes) noexcept try {
+    const auto directory = std::filesystem::temp_directory_path();
+    ULARGE_INTEGER space{};
+    GUID id{};
+    wchar_t name[40]{};
+    if (GetDriveTypeW(directory.root_path().c_str()) != DRIVE_FIXED ||
+        !GetDiskFreeSpaceExW(directory.c_str(), &space, nullptr, nullptr) ||
+        space.QuadPart <= 64 * MiB || bytes > (space.QuadPart - 64 * MiB) / 4 ||
+        FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, static_cast<int>(std::size(name)))) return {};
+    const auto path = directory / (std::wstring(L"IppView-JPEG-") + name + L".tmp");
+    return takeHandle(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                      FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_TEMPORARY, nullptr));
+} catch (...) {
+    return {};
+}
+
 StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std::uint64_t>& latest,
                         std::uint64_t generation, RegionDecoder decoder, bool hasProfile,
                         std::pair<unsigned, unsigned> limits, const IppViewStreamRegion* region = nullptr,
@@ -632,7 +651,8 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
                         bool jpegQuarterPreview = false, DecodeTiming* timing = nullptr, bool jpegQuickOnly = false,
                         PngStreamOptions png = {}, std::span<const std::uint8_t> bytes = {},
                         const ArchiveTempImage* temp = nullptr, const IppViewJpegSource* growing = nullptr,
-                        StreamFile* gainReader = nullptr) {
+                        StreamFile* gainReader = nullptr, JpegWork jpegWork = JpegWork::Bounded,
+                        bool* progressive = nullptr) {
     PixelBuffer pixels;
     struct ReadContext {
         const std::atomic<std::uint64_t>& latest;
@@ -645,6 +665,8 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
         std::shared_ptr<LinearPixels> linear;
         std::vector<unsigned> columns, rows;
         const IppViewStreamRegion* region{};
+        std::unique_lock<std::timed_mutex> largeJpeg;
+        WinHandle coefficients;
 #ifdef IPPVIEW_LCMS
         std::unique_ptr<void, decltype(&cmsDeleteTransform)> cmyk{nullptr, cmsDeleteTransform};
         std::vector<std::uint8_t> cmykRgb;
@@ -766,6 +788,23 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
     };
     stream.jpeg_quarter_preview = jpegQuarterPreview;
     stream.jpeg_quick_only = jpegQuickOnly;
+    // Keep ownership outside libjpeg's longjmp boundary. Close the file before releasing the lock.
+    if (jpegWork != JpegWork::Bounded && decoder == RegionDecoder::Jpeg) {
+        stream.jpeg_thumbnail = jpegWork == JpegWork::Thumbnail;
+        if (jpegWork == JpegWork::FullSize) stream.jpeg_full_limit = static_cast<unsigned>(fullPictureByteLimit);
+        stream.jpeg_lock_large = [](void* context) -> int {
+            auto& state = *static_cast<ReadContext*>(context);
+            state.largeJpeg = lockLargeDecode([&] {
+                return state.latest.load(std::memory_order_relaxed) != state.expected;
+            });
+            return state.largeJpeg.owns_lock();
+        };
+        stream.jpeg_open_store = [](void* context, std::uint64_t bytes) -> void* {
+            auto& state = *static_cast<ReadContext*>(context);
+            state.coefficients = jpegCoefficientFile(bytes);
+            return state.coefficients.get();
+        };
+    }
     if (timing && decoder == RegionDecoder::Jpeg) stream.jpeg_timing = &jpegTiming;
     if (timing && decoder == RegionDecoder::Png) stream.png_timing = &pngTiming;
     stream.collect_rows_only = rowsOnly;
@@ -829,6 +868,7 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
                                               ippview_read_png(file.get(), &stream, region);
         if (ok && gainReader) *gainReader = std::move(file);
     }
+    if (progressive) *progressive = stream.jpeg_progressive != 0;
     if (stream.jpeg_timing) {
         LARGE_INTEGER frequency{};
         if (QueryPerformanceFrequency(&frequency)) {
@@ -985,6 +1025,7 @@ ArchiveParallelPixels readArchivePreview(const ArchiveTempImage& temp, const Dec
     prefix.resize(amount);
     if (input.stopped()) return {};
     const auto info = inspectArchiveJpeg(prefix);
+    // Only cap speculative work while the archive reader is still verifying the entry.
     if (!info.width || !info.height ||
         static_cast<std::uint64_t>(info.width) * info.height > archiveTempPixels) return {};
     const unsigned orient = request.autoExif ? info.orientation : 1;
@@ -1133,7 +1174,7 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
                    IWICImagingFactory* factory, IWICColorContext* profile, unsigned orient,
                    REFGUID container, unsigned width, unsigned height, unsigned previewWidth,
                    unsigned previewHeight, Image& image, DecodeTiming* timing, std::span<const std::uint8_t> bytes,
-                   ArchiveParallelPixels* archiveParallel = nullptr) {
+                   ArchiveParallelPixels* archiveParallel, bool& progressive) {
     RegionDecoder decoder{};
     if (IsEqualGUID(container, GUID_ContainerFormatJpeg)) decoder = RegionDecoder::Jpeg;
     else if (IsEqualGUID(container, GUID_ContainerFormatPng)) decoder = RegionDecoder::Png;
@@ -1207,8 +1248,10 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
                              {allowUnmanagedPng, orient, decoder == RegionDecoder::Png && request.autoExif
                                  ? pngDisplayLimits : std::pair<unsigned, unsigned>{}, request.embeddedIcc,
                               decoder == RegionDecoder::Png && request.advancedColor,
-                              profile && static_cast<std::uint64_t>(width) * height * 4 > IPPVIEW_WIC_SOURCE_BYTE_LIMIT},
-                             bytes, image.archiveTemp.get(), nullptr, wantGain ? &gainReader : nullptr);
+                              profile != nullptr},
+                             bytes, image.archiveTemp.get(), nullptr, wantGain ? &gainReader : nullptr,
+                             request.thumbnail ? JpegWork::Thumbnail :
+                             request.speculative ? JpegWork::Bounded : JpegWork::Display, &progressive);
     if (result.pixels.bgra.empty()) return false;
     const auto transformStart = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!result.quarterJpegPreview) quickFit = {};
@@ -1298,7 +1341,7 @@ RegionResult readStreamRegion(const RegionRequest& request, const std::atomic<st
                              false, capture.get(), false, nullptr, false,
                              {.allowUnmanaged = true, .mapColor = request.embeddedIcc, .captureLinear = native,
                               .mapJpegCmyk = request.mapJpegCmyk}, bytes, request.archiveTemp.get(),
-                             nullptr, wantGain ? &gainReader : nullptr);
+                             nullptr, wantGain ? &gainReader : nullptr, JpegWork::Display);
     if (wantGain) {
         result.pixels.linear = jpegGainPlane(std::move(gainReader), bytes, request.fileBytes,
             latest, request.generation, result.pixels, region, profile.Get(), true);
@@ -2512,9 +2555,26 @@ PixelBuffer readFullPicturePixels(const DecodeRequest& request, const std::atomi
     if (FAILED(frame->GetSize(&width, &height)) || !width || !height ||
         static_cast<std::uint64_t>(width) * height * 4 > fullPictureByteLimit ||
         latest.load(std::memory_order_relaxed) != request.generation) return {};
+    const auto profile = request.embeddedIcc ? embeddedProfile(factory.Get(), frame.Get()) : nullptr;
+#ifdef IPPVIEW_STREAM_CODECS
+    if (IsEqualGUID(container, GUID_ContainerFormatJpeg)) {
+        const unsigned orient = request.autoExif ? orientation(frame.Get()) : 1;
+        bool progressive{};
+        auto full = readStream(request.path, latest, request.generation, RegionDecoder::Jpeg, profile != nullptr,
+                               {width, height}, nullptr, nullptr, false, nullptr, false, nullptr, false,
+                               {.mapJpegCmyk = profile != nullptr}, bytesIn, temp.get(), nullptr, nullptr,
+                               JpegWork::FullSize, &progressive);
+        if (progressive) {
+            if (full.pixels.width != width || full.pixels.height != height ||
+                !transformStreamPixels(factory.Get(), profile.Get(), orient, full, fullPictureByteLimit)) return {};
+            full.pixels.alpha = alpha;
+            return std::move(full.pixels);
+        }
+        if (latest.load(std::memory_order_relaxed) != request.generation) return {};
+    }
+#endif
     ComPtr<IWICBitmapSource> source = frame;
     if (request.autoExif && !applyOrientation(factory.Get(), source, orientation(frame.Get()))) return {};
-    const auto profile = request.embeddedIcc ? embeddedProfile(factory.Get(), frame.Get()) : nullptr;
     return copyFullPicture(factory.Get(), source, profile.Get(), alpha);
 }
 
@@ -3059,8 +3119,8 @@ DecodeResult decode(const DecodeRequest& request, const std::atomic<std::uint64_
     if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0 ||
         width > 1048576 || height > 1048576) return fail(L"图片尺寸无效或超出当前读取范围。");
 
-    if (image.archiveTemp && static_cast<std::uint64_t>(width) * height > archiveTempPixels)
-        return fail(L"包内超大图超过 2 亿像素。");
+    // The entry has passed archive verification. Let the bounded JPEG decoder
+    // select resident or file-backed coefficients from the actual sampling grid.
     const unsigned orient = request.autoExif ? orientation(frame.Get()) : 1;
     const bool transposed = orient >= 5;
     image.width = transposed ? height : width;
@@ -3072,11 +3132,12 @@ DecodeResult decode(const DecodeRequest& request, const std::atomic<std::uint64_
         std::chrono::steady_clock::now() - started).count();
     if (cancelled()) return finish();
 #ifdef IPPVIEW_STREAM_CODECS
+    bool progressive{};
     if (request.page == 0 && streamPreview(request, latest, factory.Get(),
         request.embeddedIcc ? profile.Get() : nullptr, orient, container,
         width, height, transposed ? previewHeight : previewWidth,
         transposed ? previewWidth : previewHeight, image,
-        request.measureTiming || image.archiveTemp ? &result.timing : nullptr, bytes, &archiveParallel)) {
+        request.measureTiming || image.archiveTemp ? &result.timing : nullptr, bytes, &archiveParallel, progressive)) {
         if (!image.preview.linear && !image.decodedColor && !cancelled()) {
             const auto profileStart = std::chrono::steady_clock::now();
             image.preview.linear = readLinearProfile(factory.Get(), frame.Get(), profile.Get(), image.exifOrientation, request);
@@ -3085,6 +3146,8 @@ DecodeResult decode(const DecodeRequest& request, const std::atomic<std::uint64_
         }
         return finish();
     }
+    if (progressive && !request.jpegQuickOnly && !cancelled())
+        return fail(L"无法完整读取渐进式 JPEG，请检查文件、可用内存和本地临时目录空间。");
 #endif
     if (request.jpegQuickOnly || cancelled()) return finish();
     const bool jpegXr = IsEqualGUID(container, GUID_ContainerFormatWmp);
@@ -3265,6 +3328,12 @@ std::optional<RegionRequest> inspectWebtoonPage(const std::filesystem::path& pat
         if (error) return info;
     } else info.fileBytes = memberSize ? memberSize : bytes.size();
     const auto format = detectImageExtension(path, bytes);
+    if (format == L".psd" || format == L".psb") {
+        ImageInput input(path, bytes, info.fileBytes);
+        std::array<BYTE, 26> header{};
+        if (input.read(0, header)) inspectPhotoshopPage(header, info);
+        return info;
+    }
     if (format == L".avif" || format == L".webp") {
         if (info.fileBytes > (format == L".webp" && bytes.empty() ? animationFileLimit : archiveEntryLimit)) {
             info.webtoonLimited = true;
@@ -3483,7 +3552,7 @@ RegionResult readImageRegion(const RegionRequest& request, const std::atomic<std
         sized.memorySource = std::make_shared<PixelBuffer>(readWebtoonPixels(sized, latest));
         return finish(readMemoryRegion(sized, latest));
     }
-    if (request.decoder == RegionDecoder::Photoshop) result.pixels = readPhotoshopRegion(sized, latest);
+    if (request.decoder == RegionDecoder::Photoshop) result = readPhotoshopRegion(sized, latest);
     else if (request.decoder == RegionDecoder::Bmp) result.pixels = readBmpRegion(sized, latest);
     else if (request.decoder == RegionDecoder::Tiff) result.pixels = readTiffRegion(sized, latest);
 #ifdef IPPVIEW_TIFF_BLOCKS

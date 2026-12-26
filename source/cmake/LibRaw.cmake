@@ -1,10 +1,10 @@
 # The viewer resolves LibRaw's C API through its existing on-demand codec loader.
 set(IPPVIEW_LIBRAW_ROOT "" CACHE PATH "Shared build-kit/prepare-libraw.ps1 output")
-set(ippview_libraw_source "${IPPVIEW_LIBRAW_ROOT}/LibRaw-0.22.3")
+include("${CMAKE_CURRENT_LIST_DIR}/LibRawVersion.cmake")
 set(ippview_libraw_dll "${IPPVIEW_LIBRAW_ROOT}/build/ippview-raw.dll")
 if(NOT EXISTS "${ippview_libraw_source}/libraw/libraw.h" OR NOT EXISTS "${ippview_libraw_dll}")
     message(FATAL_ERROR "Run build-kit/prepare-libraw.ps1 and set IPPVIEW_LIBRAW_ROOT.")
 endif()
 target_include_directories(ippview SYSTEM PRIVATE "${ippview_libraw_source}")
 install(FILES "${ippview_libraw_dll}" DESTINATION codecs)
-install(FILES "${ippview_libraw_source}.tar.gz" DESTINATION licenses)
+install(FILES "${ippview_libraw_archive}" DESTINATION licenses)

@@ -71,6 +71,8 @@ void App::checkSmoke() {
         MapWindowPoints(canvas, window, &canvasOrigin, 1);
         const auto source = current_.u8string();
         if (smoke_.hold) {
+            fprintf(report, "readingFrames=%u\nreadingCovered=%u\nreadingRequests=%u\nreadingDecodeMs=%.2f\n",
+                    smokeReadingFrames_, smokeReadingCovered_, smokeReadingRequests_, smokeReadingDecodeMs_);
             fprintf(report, "collectionIndex=%zu\ncollectionCount=%zu\nthumbnailIndex=%zu\nanimationIndex=%u\n",
                     index_, collectionSize(), thumbnailStrip_->selected(), animationIndex_);
             if (activeArchive_) {
@@ -79,6 +81,7 @@ void App::checkSmoke() {
                     if (ch == u8'\n' || ch == u8'\r') ch = u8'_';
                 fprintf(report, "archiveMember=%s\n", reinterpret_cast<const char*>(member.c_str()));
             }
+            if (reading()) fprintf(report, "readingCanvasWidth=%.6f\n", canvasSize().x);
             if (inWebtoon()) {
                 const auto p = webtoon_->progress();
                 fprintf(report, "webtoonTotal=%llu\nwebtoonInspected=%llu\nwebtoonVerified=%llu\n"
@@ -94,12 +97,21 @@ void App::checkSmoke() {
                         readingOffset(), view_.scale(canvasSize(), imageSize()), view_.pan.x);
             }
             if (inWebtoon() && webtoon_->ready()) {
+                fprintf(report, "readingPageWidth=%.6f\n", webtoon_->width());
                 if (const auto position = webtoon_->position(webtoon_->selected()))
                     fprintf(report, "readingCenterX=%.6f\n", position->x);
                 fprintf(report, "readingIndex=%zu\nreadingCount=%zu\nreadingOffset=%.6f\n",
                         webtoon_->selected(), webtoon_->size(), webtoon_->offset());
                 const auto ready = std::ranges::count_if(webtoonDraw_, [](const auto& tile) { return tile.bitmap != nullptr; });
                 fprintf(report, "readingDrawn=%zu\nreadingVisible=%zu\n", static_cast<size_t>(ready), webtoonDraw_.size());
+                if (!webtoonDraw_.empty() && webtoonDraw_.front().bitmap)
+                    fprintf(report, "readingTileWidth=%u\n", webtoonDraw_.front().bitmap->GetPixelSize().width);
+                const auto native = std::ranges::count_if(webtoonDraw_, [](const auto& tile) {
+                    if (!tile.bitmap) return false;
+                    const auto pixels = tile.bitmap->GetPixelSize();
+                    return pixels.width == tile.destination.width() && pixels.height == tile.destination.height();
+                });
+                fprintf(report, "readingNativeTiles=%zu\n", static_cast<size_t>(native));
                 if (const auto page = webtoon_->visionPage()) {
                     fprintf(report, "readingPageTop=%.6f\nreadingPageHeight=%.6f\n",
                             page->destination.top, page->destination.height());

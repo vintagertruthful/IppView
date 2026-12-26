@@ -348,7 +348,7 @@ ThumbnailStrip::Request ThumbnailStrip::thumbnailRequest(size_t index) const {
     request.cachePngRows = request.diskCache = request.advancedColor = request.retainIppStillSource = false;
     request.jpegFitWidth = request.jpegFitHeight = 0;
     request.embeddedIcc = embeddedIcc_;
-    request.speculative = true;
+    request.speculative = request.thumbnail = true;
     request.rawMode = RawMode::EmbeddedOnly;
     return {std::move(request), index};
 }

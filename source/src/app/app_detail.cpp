@@ -105,8 +105,10 @@ void App::activateCachedDetail(DetailRegion region, IppStillDetailLayer layer) {
 
 bool App::uploadDetail(const PixelBuffer& pixels, DetailRegion detail, std::uint64_t generation) {
     const bool ippStill = image_.regionDecoder == RegionDecoder::IppStill;
+    const bool readingPair = panHeld() && dragging_ && isPhotoshopReading() && !detail.native() &&
+                             prefs_.cache == CacheMode::Memory && !limitedCpu_ && !pixels.linear;
     if (!renderer_->setDetail(pixels, detail, generation, ippStill ? ippStillGpuDetailBudget : 0,
-                              !ippStill || prefs_.cache != CacheMode::Disabled)) {
+                              !ippStill || prefs_.cache != CacheMode::Disabled, readingPair)) {
         if (ippStill && !renderer_->hasDetail()) {
             activeDetail_.reset();
             detailPresented_ = false;
@@ -200,6 +202,7 @@ void App::cancelDetailRequest() {
 void App::clearDetail(bool retain) {
     cancelDetailRequest();
     lastDetailView_.reset();
+    readingPixels_.reset();
     if (renderer_) {
         if (retain) renderer_->suspendDetail();
         else renderer_->clearDetail();
@@ -229,15 +232,15 @@ bool App::expensivePngDetail() const {
 }
 
 void App::beginViewMotion() {
-    if (loading_ || reading() || image_.animationFrames >= 2) return;
-    constexpr auto held = Clock::time_point::max();
-    if (panHeld()) return;
-    if (dragging_) {
+    if (loading_ || image_.animationFrames >= 2 || panHeld()) return;
+    const bool captured = dragging_ || readingGrab_;
+    if (reading() && (!captured || seeking_ || !isPhotoshopReading())) return;
+    if (captured) {
         KillTimer(window, viewMotionTimer);
     } else if (static_cast<std::uint64_t>(image_.width) * image_.height < 8 * MiB ||
                !SetTimer(window, viewMotionTimer, viewMotionIdleMs, nullptr)) return;
     detailBlendStart_ = {};
-    viewMotionUntil_ = dragging_ ? held :
+    viewMotionUntil_ = captured ? Clock::time_point::max() :
         Clock::now() + std::chrono::milliseconds(viewMotionIdleMs);
 }
 
@@ -245,6 +248,7 @@ bool App::cancelViewMotion() {
     panPending_ = false;
     wheelZoom_.reset();
     if (!viewInMotion()) return false;
+    if (panHeld() && isPhotoshopReading()) renderer_->releaseReadingPair();
     KillTimer(window, viewMotionTimer);
     viewMotionUntil_ = {};
     lastDetailView_.reset();
@@ -276,6 +280,7 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
     const bool approachingPreviewLimit = view_.mode == ZoomMode::Manual && scale * (1.0f + prefs_.wheelZoomPercent / 100.0f) >= density;
     const bool svg = image_.regionDecoder == RegionDecoder::Svg;
     const bool photoshop = image_.regionDecoder == RegionDecoder::Photoshop;
+    const bool photoshopReading = photoshop && reading();
     const bool ippStill = image_.regionDecoder == RegionDecoder::IppStill;
     if (svg ? scale <= density * 1.02f :
         (density >= 1 || (scale < 1 && scale <= density * (photoshop ? 1.0f : 1.12f) && !approachingPreviewLimit))) {
@@ -295,7 +300,8 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
     const bool zoomTarget = scale < 1 && view_.mode == ZoomMode::Manual && !liveResize_ &&
         (cachedView || image_.regionDecoder == RegionDecoder::Jpeg);
     const bool moving = dragging_ || readingGrab_ || readingTarget_ || (viewInMotion() && !zoomTarget);
-    const auto previous = std::exchange(lastDetailView_, moving ? std::optional{visible} : std::nullopt);
+    // A wheel notch can move a full line without an animation or drag event.
+    const auto previous = std::exchange(lastDetailView_, moving || photoshopReading ? std::optional{visible} : std::nullopt);
     // Once settled, the available PNG rows must not change the sampling grid.
     const auto idlePadding = png && scale < 1 ? 0u : 96u;
     const auto padding = moving ? static_cast<unsigned>(std::clamp(128.f / scale, 96.f, 512.f)) : idlePadding;
@@ -320,7 +326,10 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
             scaledPan = true;
         }
     }
-    if (panHeld() && previous && !svg && !scaledPan && requested.source.contains(visible)) {
+    // A Photoshop reading band already includes directional padding. Applying
+    // both pan policies would evict the overlapping rows on every reversal.
+    const bool reservePan = panHeld() && !photoshopReading;
+    if (reservePan && previous && !svg && !scaledPan && requested.source.contains(visible)) {
         auto ahead = requested;
         if (!ippStill) {
             alignPanExtent(visible.width, ahead.source.width, ahead.width);
@@ -332,7 +341,10 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
     // A settled 4K viewport can need more than the normal 16 MiB even below
     // 100%. Drop the pan margins before spending the larger texture budget.
     const bool needNative = scale >= 1 && fitsDetail(visible.width, visible.height, nativeRegionByteLimit / 4);
-    if (!svg && !moving && allowLarge && !requested.native() &&
+    const bool bodyDrag = photoshopReading && panHeld() && dragging_ && !seeking_;
+    if (photoshopReading)
+        requested = readingBand(requested, visible, image_.width, image_.height, previous, scale, limitedCpu_, bodyDrag);
+    if (!svg && (!moving || photoshopReading) && allowLarge && !requested.native() &&
         (needNative || (photoshop && requested.density() < scale))) {
         const auto candidate = planViewportDetail(visible, std::min(scale, 1.0f), true);
         MEMORYSTATUSEX memory{sizeof(memory)};
@@ -352,7 +364,25 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
         .svg = svg, .scaledPan = scaledPan, .moving = moving,
         .nativePan = nativePan, .ippStill = ippStill, .dragging = dragging_,
     };
-    const auto needed = neededDetail(requested, visible, previous, scale, flags);
+    const auto needed = photoshopReading ? readingNeed(requested, visible, previous, bodyDrag) :
+        neededDetail(requested, visible, previous, scale, flags);
+    // Keep the source columns fixed when only the leading rows are missing.
+    // Moving both edges on a diagonal would throw away the entire overlap.
+    if (bodyDrag && requested.native() && activeDetail_ && activeDetail_->native()) {
+        const auto old = activeDetail_->source;
+        auto aligned = requested.source;
+        // Fractional zoom can shift the rounded stride by one four-pixel step.
+        // Reuse the old extent within the same texture budget, including at the bottom edge.
+        if (std::max(old.width, aligned.width) - std::min(old.width, aligned.width) <= 4 &&
+            fitsDetail(old.width, old.height)) {
+            aligned = old;
+            aligned.y = std::min(requested.source.y, image_.height - old.height);
+        } else if (old.width < aligned.width) {
+            const auto margin = (aligned.width - old.width) / 2;
+            aligned.x = std::min(old.x - std::min(old.x, margin), image_.width - aligned.width);
+        }
+        if (aligned.contains(needed.source)) requested = {aligned, aligned.width, aligned.height};
+    }
     if (ippStill) {
         if (!moving && !ippStillSourceCurrent()) {
             invalidateIppStillSource();
@@ -360,24 +390,23 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
         }
         noteIppStillDetailIntent(needed, scale, moving);
     }
-    if (activeDetail_ && (*activeDetail_ == requested || activeDetail_->canServe(needed, moving))) {
+    if (activeDetail_ && (*activeDetail_ == requested || activeDetail_->canServe(needed, moving || photoshopReading))) {
         // Reversing direction can briefly bring the old crop back into view.
         // Finish a wider in-flight crop if it still covers the next frame.
-        if (panHeld() && pendingDetail_ && pendingDetail_->submittedAt &&
-            pendingDetail_->region.canServe(needed, true) &&
-            pendingDetail_->region.source.contains(activeDetail_->source)) {
+        if (pendingDetail_ && pendingDetail_->submittedAt && pendingDetail_->region.canServe(needed, true) &&
+            (photoshopReading || (panHeld() && pendingDetail_->region.source.contains(activeDetail_->source)))) {
             pendingDetail_->refreshAfterCompletion = false;
             return;
         }
         cancelDetailRequest();
         return;
     }
-    if (const auto cached = renderer_->reuseDetail(needed, moving)) {
+    if (const auto cached = renderer_->reuseDetail(needed, moving || photoshopReading)) {
         activateCachedDetail(*cached, IppStillDetailLayer::Gpu);
         return;
     }
     if (ippStill && reuseIppStillCpuDetail(requested, needed, moving)) return;
-    if (panHeld() && !svg && !renderer_->hasLinearImage() &&
+    if (reservePan && !svg && !renderer_->hasLinearImage() &&
         (!ippStill || (requested.native() && image_.ippStillSource))) {
         const auto reserve = panReserve(requested, visible, image_.width, image_.height,
                                         activeDetail_ ? &*activeDetail_ : nullptr, needed.source);
@@ -388,11 +417,13 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
 
 void App::queueDetail(DetailRegion requested, DetailRegion needed, ImageRegion visible,
                       DetailPlanFlags flags, bool cachedRows, UINT delay) {
+    const bool photoshopReading = reading() && image_.regionDecoder == RegionDecoder::Photoshop;
     if (pendingDetail_) {
-        const auto action = pendingDetail_->action(needed, visible, flags.moving, delay);
-        // Changing the crop must not restart a whole-image JXL row build.
-        // Navigation and source replacement still cancel the worker via clearDetail().
-        if (image_.nativeRows && (action == PendingAction::Cancel || action == PendingAction::RefreshAfterCompletion)) {
+        const auto action = pendingDetail_->action(needed, visible, flags.moving || photoshopReading, delay);
+        // Changing the crop must not restart a whole-image decode.
+        // Navigation and source replacement still cancel it via clearDetail().
+        if (image_.nativeRows &&
+            (action == PendingAction::Cancel || action == PendingAction::RefreshAfterCompletion)) {
             pendingDetail_->refreshAfterCompletion = true;
             return;
         }
@@ -404,7 +435,7 @@ void App::queueDetail(DetailRegion requested, DetailRegion needed, ImageRegion v
             return;
         case PendingAction::RefreshAfterCompletion:
             // Only PNG rows and retained planes can feed a different settled crop.
-            if (!flags.moving && !flags.ippStill &&
+            if (!flags.moving && !photoshopReading && !flags.ippStill &&
                 (image_.regionDecoder != RegionDecoder::Png || prefs_.cache != CacheMode::Memory)) {
                 cancelDetailRequest();
                 break;
@@ -432,7 +463,13 @@ void App::queueDetail(DetailRegion requested, DetailRegion needed, ImageRegion v
     // before committing to a more expensive, phase-dependent output grid.
     const bool immediatePan = panHeld() && requested.native() &&
         (cachedRows || image_.regionDecoder == RegionDecoder::Jpeg);
-    if (image_.nativeRows || immediatePan || !deferDetail(timing.delay(delay, waiting, elapsed), arm)) requestDetail();
+    const bool readyBand = photoshopReading && requested.native() && requested.source.height > visible.height &&
+        (!flags.moving || (activeDetail_ && activeDetail_->source.contains(visible)) ||
+         (panHeld() && flags.dragging && requested.source.width > visible.width));
+    const bool scaledBand = photoshopReading && panHeld() && flags.dragging && !requested.native() &&
+                            requested.source.height >= visible.height + visible.height / 5;
+    if (image_.nativeRows || immediatePan || readyBand || scaledBand ||
+        !deferDetail(timing.delay(delay, waiting, elapsed), arm)) requestDetail();
 }
 
 void App::requestDetail() {
@@ -465,6 +502,12 @@ void App::requestDetail() {
     const bool hdrDetail = hdrRequested_ && canOutputHdr() && supportsLinearDetail(image_);
     request.advancedColor = (ippStill || hdrDetail) ? renderer_->hasLinearImage() : renderer_->usingLinearImage();
     if (!activeArchive_ && prefs_.cache == CacheMode::Disk) request.diskOptions = configuredDiskCache();
+    if (smoke_.hold && reading()) ++smokeReadingRequests_;
+    if (reading() && request.decoder == RegionDecoder::Photoshop && prefs_.cache == CacheMode::Memory &&
+        detail.native() && !request.advancedColor && readingPixels_) {
+        request.previousRegion = readingBand_;
+        request.previousPixels = readingPixels_;
+    }
     request.ippStillEpoch = ippStillDetailEpoch_;
     if (ippStill && request.ippStillSource && detail.native() && !request.advancedColor && !image_.alpha &&
         !image_.hasEmbeddedIcc && !ippStillCpuDetails_.empty()) {
@@ -609,7 +652,9 @@ void App::applyDetail() {
         return;
     }
     const auto now = Clock::now();
-    const bool soften = !activeDetail_ && !lastDetailView_ && !prefs_.pixels &&
+    const bool photoshopReading = reading() && request.decoder == RegionDecoder::Photoshop;
+    if (smoke_.hold && reading()) smokeReadingDecodeMs_ += completed->second.decodeMs;
+    const bool soften = !photoshopReading && !activeDetail_ && !lastDetailView_ && !prefs_.pixels &&
         view_.mode != ZoomMode::Actual && view_.mode != ZoomMode::Manual &&
         !renderer_->usesWarp() && now - submittedAt >= std::chrono::milliseconds(95);
     if (!uploadDetail(completed->second.pixels, detail, request.generation)) return retry();
@@ -631,6 +676,12 @@ void App::applyDetail() {
             cacheIppStillCpuDetail(request, detail, std::move(completed->second.pixels));
     }
     if (!smoke_.report.empty()) smokeSubmittedDetailGeneration_ = request.generation;
+    if (photoshopReading && prefs_.cache == CacheMode::Memory && !request.advancedColor &&
+        detail.native() && detail.bytes() <= regionByteLimit &&
+        !completed->second.pixels.linear) {
+        readingBand_ = detail.source;
+        readingPixels_ = std::make_shared<PixelBuffer>(std::move(completed->second.pixels));
+    } else readingPixels_.reset();
     if (completed->second.diskHit) ++diskDetailHits_;
     if (prefs_.cache == CacheMode::Disk && request.diskOptions == configuredDiskCache() && !completed->second.diskHit) {
         const bool worthStoring = completed->second.decodeMs >= 8 ||

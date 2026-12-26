@@ -5,7 +5,7 @@
 
 namespace ippview {
 
-// Serialize transient full-sensor and oversized JXL work, including export.
+// Serialize memory-intensive RAW, JPEG and JPEG XL decodes, including export.
 inline std::timed_mutex largeDecodeMutex;
 
 inline std::unique_lock<std::timed_mutex> lockLargeDecode(const auto& cancelled) {

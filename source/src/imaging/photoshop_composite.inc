@@ -66,8 +66,102 @@ void photoshopUndoPrediction(std::span<std::uint8_t> row, unsigned depth) {
     }
 }
 
+// Row indices increase across all channels of a composite, or within one layer
+// plane. Even a crop must account for the skipped rows and the tail of the file.
+struct PhotoshopRows {
+    Input data, lengths;
+    unsigned compression, countBytes;
+    size_t rowSize;
+    bool composite;
+    size_t position{};
+    std::vector<std::uint8_t> expanded;
+#ifdef IPPVIEW_STREAM_CODECS
+    PhotoshopZip zip;
+#endif
+
+    bool open() {
+        if (compression) expanded.resize(rowSize);
+#ifdef IPPVIEW_STREAM_CODECS
+        return compression < 2 || zip.open(data.rest);
+#else
+        return compression < 2;
+#endif
+    }
+
+    bool packedLengthValid(size_t n) const {
+        return !composite || (n >= 2 && n <= 2 * rowSize + 4096);
+    }
+
+    bool skipTo(size_t next, const auto& cancelled) {
+        if (next < position) return false;
+        const auto count = next - position;
+        position = next;
+        if (!count) return true;
+        if (!compression) data.take(count * rowSize);
+        else if (compression == 1) {
+            // At most 56 * 300000 entries, so even 32-bit PSB lengths fit
+            // in a 64-bit sum. Check the span once before reading each run.
+            const auto table = lengths.take(count * countBytes);
+            if (!lengths.valid) return false;
+            size_t bytes{};
+            const auto* p = table.data();
+            for (size_t i = 0; i < count; ++i) {
+                if (!(i & 1023) && cancelled()) return false;
+                unsigned n = (p[0] << 8) | p[1];
+                if (countBytes == 4) n = (n << 16) | (p[2] << 8) | p[3];
+                if (!packedLengthValid(n)) return false;
+                bytes += n;
+                p += countBytes;
+            }
+            data.take(bytes);
+        }
+#ifdef IPPVIEW_STREAM_CODECS
+        else {
+            for (size_t i = 0; i < count; ++i)
+                if (cancelled() || !zip.row(expanded)) return false;
+        }
+#endif
+        return data.valid;
+    }
+
+    Bytes read(size_t index, [[maybe_unused]] unsigned depth, const auto& cancelled) {
+        if (cancelled() || !skipTo(index, cancelled)) return {};
+        ++position;
+        if (!compression) return data.take(rowSize);
+        if (compression == 1) {
+            const auto n = lengths.be(countBytes);
+            if (!lengths.valid || !packedLengthValid(n)) return {};
+            const auto encoded = data.take(n);
+            if (!data.valid || !unpackBits({encoded}, expanded)) return {};
+        }
+#ifdef IPPVIEW_STREAM_CODECS
+        else {
+            if (!zip.row(expanded)) return {};
+            if (compression == 3) photoshopUndoPrediction(expanded, depth);
+        }
+#endif
+        return expanded;
+    }
+
+    bool finish(size_t total, const auto& cancelled) {
+        if (!skipTo(total, cancelled) || cancelled()) return false;
+#ifdef IPPVIEW_STREAM_CODECS
+        if (compression >= 2) return zip.finish();
+#endif
+        return true;
+    }
+};
+
+// Keep up to two samples per axis for the final area filter. A chapter tile and
+// its verification pass must never allocate the full document to shrink it.
+std::pair<unsigned, unsigned> photoshopTileSize(ImageRegion area, const DecodeRequest& request, unsigned depth) {
+    const auto factor = depth == 32 || std::uint64_t{request.maxWidth} * request.maxHeight > smallRegionByteLimit / 4
+        ? 1u : 2u;
+    return {std::min(area.width, request.maxWidth * factor), std::min(area.height, request.maxHeight * factor)};
+}
+
 bool photoshop(PhotoshopDocument& doc, ImageRegion area, const DecodeRequest& request, CompatiblePixels& image,
-               bool full, const auto& cancelled, std::optional<bool> knownMatte = {}) {
+               bool full, const auto& cancelled, std::optional<bool> knownMatte = {}, bool webtoon = false) {
     Input in{doc.composite};
     const auto version = doc.info.version;
     const std::uint64_t channels = doc.info.channels;
@@ -82,9 +176,12 @@ bool photoshop(PhotoshopDocument& doc, ImageRegion area, const DecodeRequest& re
     const auto pixelLimit = depth == 32 ? 24'000'000ull : compatiblePixelLimit;
     // The encoded planes use document coordinates. Only materialize the requested
     // rectangle, even when the complete PSB exceeds the full-frame pixel budget.
-    const bool sample = static_cast<std::uint64_t>(area.width) * area.height > pixelLimit;
     unsigned width = area.width, height = area.height;
-    if (sample) {
+    if (webtoon) {
+        const auto size = photoshopTileSize(area, request, depth);
+        width = size.first;
+        height = size.second;
+    } else if (static_cast<std::uint64_t>(area.width) * area.height > pixelLimit) {
         if (full || !request.maxWidth || !request.maxHeight) return false;
         const auto size = request.exactPreviewSize ? std::pair{request.maxWidth, request.maxHeight} :
                           previewSize(area.width, area.height, request.maxWidth, request.maxHeight);
@@ -94,6 +191,7 @@ bool photoshop(PhotoshopDocument& doc, ImageRegion area, const DecodeRequest& re
         if (width > area.width || height > area.height || static_cast<std::uint64_t>(width) * height > limit / 4)
             return false;
     }
+    const bool sample = width != area.width || height != area.height;
     const auto palette = doc.palette;
     if (indexed && palette.size() < 768) return false;
     const auto transparentIndex = indexed && doc.transparency.size() == 2 ? Input{doc.transparency}.be(2) : 256;
@@ -116,13 +214,8 @@ bool photoshop(PhotoshopDocument& doc, ImageRegion area, const DecodeRequest& re
         (rle && (channels * h * 2 > in.rest.size() ||
                  static_cast<std::uint64_t>(height) * rowSize * (baseChannels + mergedAlpha) > workLimit)) ||
         (zip && (rawSize > workLimit || in.rest.empty() || in.rest.size() > workLimit))) return false;
-#ifdef IPPVIEW_STREAM_CODECS
-    PhotoshopZip compressed;
-    if (zip && !compressed.open(in.rest)) return false;
-#else
-    if (zip) return false;
-#endif
-    if (!image.resize(width, height)) return false;
+    PhotoshopRows rows{in, lengths, compression, countSize, rowSize, true};
+    if (!rows.open() || !image.resize(width, height)) return false;
     auto profile = doc.profile;
     image.hasEmbeddedIcc = !profile.empty();
     if (profile.size() > 4 * 1024 * 1024) profile = {};
@@ -134,28 +227,17 @@ bool photoshop(PhotoshopDocument& doc, ImageRegion area, const DecodeRequest& re
     if (depth != 32 && (mode == 3 || indexed || directCmyk) && !profile.empty())
         image.icc.assign(profile.begin(), profile.end());
 
-    std::vector<std::uint8_t> expanded(compression ? rowSize : 0);
     std::vector<float> floating;
     if (depth == 32) floating.resize(static_cast<size_t>(width) * height * 4, 1);
     std::vector<unsigned> columns(sample ? width : 0);
     for (unsigned x = 0; x < columns.size(); ++x) columns[x] = area.x + sampleCenter(x, area.width, width);
-    for (unsigned c = 0; c < channels; ++c) {
-        const bool alphaChannel = c == baseChannels && mergedAlpha;
-        unsigned dy = 0;
-        for (unsigned y = 0; y < h; ++y) {
-            if (cancelled()) return false;
-            const auto encoded = zip ? Bytes{} : in.take(rle ? lengths.be(countSize) : rowSize);
-            if (!in.valid || !lengths.valid || (rle && (encoded.size() < 2 || encoded.size() > 2 * rowSize + 4096)))
-                return false;
-#ifdef IPPVIEW_STREAM_CODECS
-            if (zip && !compressed.row(expanded)) return false;
-#endif
-            if ((c >= baseChannels && !alphaChannel) || dy == height ||
-                y != area.y + (sample ? sampleCenter(dy, area.height, height) : dy)) continue;
-            if (rle && !unpackBits({encoded}, expanded)) return false;
-            if (compression == 3) photoshopUndoPrediction(expanded, depth);
-            const Bytes row = compression ? Bytes{expanded} : encoded;
-            const auto start = static_cast<size_t>(dy++) * width;
+    for (unsigned c = 0; c < baseChannels + mergedAlpha; ++c) {
+        const bool alphaChannel = c == baseChannels;
+        for (unsigned dy = 0; dy < height; ++dy) {
+            const auto y = area.y + (sample ? sampleCenter(dy, area.height, height) : dy);
+            const auto row = rows.read(static_cast<size_t>(c) * h + y, depth, cancelled);
+            if (row.size() != rowSize) return false;
+            const auto start = static_cast<size_t>(dy) * width;
             auto* out = image.bgra.data() + start * 4;
             for (unsigned dx = 0; dx < width; ++dx, out += 4) {
                 const unsigned x = sample ? columns[dx] : area.x + dx;
@@ -195,9 +277,7 @@ bool photoshop(PhotoshopDocument& doc, ImageRegion area, const DecodeRequest& re
         if (c + 1 == baseChannels && ((cmyk && !directCmyk) || lab || (gray && depth != 32 && !profile.empty())) &&
             !photoshopColor(image, mode, request.embeddedIcc ? profile : Bytes{}, cancelled)) return false;
     }
-#ifdef IPPVIEW_STREAM_CODECS
-    if (zip && !compressed.finish()) return false;
-#endif
+    if (!rows.finish(channels * h, cancelled)) return false;
     doc.info.whiteMatte = whiteMatte;
     if (whiteMatte && partial) {
         for (unsigned y = 0; y < height; ++y) {

@@ -66,8 +66,10 @@ void App::zoom(float multiplier, Point point, bool wheelInput) {
     if (compareActive()) { compareZoom(multiplier, point, wheelInput); return; }
     scheduleProgress();
     if (inWebtoon()) {
-        const float width = std::max(1.0f, webtoon_->width());
-        webtoonWidth_ = std::clamp(width * multiplier, std::min(width, 64.0f), std::max(width, 6144.0f));
+        if (!webtoon_->ready()) return;
+        const float width = webtoon_->layoutWidth();
+        webtoonWidth_ = std::clamp(width * multiplier, std::min(width, 64.0f),
+                                   std::max(width, static_cast<float>(maxReadingPixels)));
         stopReadingScroll();
         refresh();
         return;
@@ -111,11 +113,7 @@ void App::setMode(ZoomMode mode) {
     if ((!hasImage() && !firstFramePixels_) || readingLocked_) return;
     if (compareActive()) { compareMode(mode); return; }
     if (inWebtoon()) {
-        if (mode == ZoomMode::Actual) {
-            webtoonWidth_ = activeWebtoonPageWidth();
-            scheduleProgress();
-            refresh();
-        } else setReadingWidth(ReadingWidth::Fit);
+        setReadingWidth(mode == ZoomMode::Actual ? ReadingWidth::Actual : ReadingWidth::Fit);
         return;
     }
     if (reading()) endReading();
@@ -419,6 +417,28 @@ void App::presentPanFrame(Clock::time_point now) {
     invalidateCanvas();
 }
 
+void App::panChanged() {
+    const bool firstPan = !panHeld();
+    beginViewMotion();
+    if (!panHeld() || liveResize_) {
+        viewportChanged();
+        if (firstPan && !reading() && !liveResize_) UpdateWindow(canvasWindow());
+        return;
+    }
+    // Clamp every input delta, but plan crops and redraw only once per display interval.
+    if (firstPan || panInterval_ == Clock::duration::zero()) {
+        ensureFrameTimer();
+        panInterval_ = refreshInterval(window);
+    }
+    const auto now = Clock::now();
+    if (firstPan || now >= nextPanFrame_) {
+        presentPanFrame(now);
+        if (firstPan) UpdateWindow(canvasWindow());
+    } else if (!std::exchange(panPending_, true) && InSendMessage()) {
+        PostMessageW(window, WM_NULL, 0, 0); // Wake GetMessage for synchronous input.
+    }
+}
+
 void App::mouseMove(Point point) {
     if (movingOverview_) { moveOverview(point); return; }
     if (!dragging_) return;
@@ -431,39 +451,24 @@ void App::mouseMove(Point point) {
     if (seeking_) seek(point);
     else if (inWebtoon()) {
         if (!readingLocked_) webtoon_->pan(point.x - dragLast_.x);
-        setReadingOffset(readingOffset() - (point.y - dragLast_.y));
+        setReadingOffset(readingOffset() - (point.y - dragLast_.y) * (prefs_.readingDragPercent / 100.f));
         dragLast_ = point;
         invalidateCanvas();
     } else {
         const auto previousPan = view_.pan;
         const auto viewport = canvasSize(), image = imageSize();
-        const float dy = point.y - dragLast_.y;
-        if (!readingLocked_) view_.pan.x += point.x - dragLast_.x;
-        if (reading()) view_.scrollReading(viewport, image, view_.readingOffset(viewport, image) - dy);
+        const double previousOffset = reading() ? view_.readingOffset(viewport, image) : 0;
+        const float speed = (reading() ? prefs_.readingDragPercent : prefs_.dragPercent) / 100.f;
+        const float dy = (point.y - dragLast_.y) * speed;
+        if (!readingLocked_) view_.pan.x += (point.x - dragLast_.x) * (reading() ? 1.f : speed);
+        if (reading()) view_.scrollReading(viewport, image, previousOffset - dy);
         else view_.pan.y += dy;
-        if (reading()) scheduleProgress();
         view_.clamp(viewport, image);
         dragLast_ = point;
-        if (!reading() && view_.pan.x == previousPan.x && view_.pan.y == previousPan.y) return;
-        const bool firstPan = !panHeld();
-        beginViewMotion();
-        if (!panHeld() || liveResize_) {
-            viewportChanged();
-            if (firstPan && !reading() && !liveResize_) UpdateWindow(canvasWindow());
-            return;
-        }
-        // Clamp every input delta, but plan crops and redraw only once per display interval.
-        if (firstPan || panInterval_ == Clock::duration::zero()) {
-            ensureFrameTimer();
-            panInterval_ = refreshInterval(window);
-        }
-        const auto now = Clock::now();
-        if (firstPan || now >= nextPanFrame_) {
-            presentPanFrame(now);
-            if (firstPan) UpdateWindow(canvasWindow());
-        } else if (!std::exchange(panPending_, true) && InSendMessage()) {
-            PostMessageW(window, WM_NULL, 0, 0); // Wake GetMessage for synchronous input.
-        }
+        if (view_.pan.x == previousPan.x && view_.pan.y == previousPan.y &&
+            (!reading() || view_.readingOffset(viewport, image) == previousOffset)) return;
+        if (reading()) scheduleProgress();
+        panChanged();
     }
 }
 
@@ -476,10 +481,10 @@ void App::mouseUp() {
     updateEdgeTargets();
     if (wasDragging) {
         if (panPending_) syncNavigator();
-        finishViewMotion();
+        if (viewInMotion()) finishViewMotion();
+        else if (reading()) scheduleDetail();
         if (readingActivePanel_) updateReadingUi();
     }
-    if (reading()) scheduleDetail();
     if (save) applySettings();
 }
 

@@ -5,6 +5,14 @@ namespace ippview::viewer {
 
 constexpr ULONGLONG readingReminderDuration = 3600;
 
+void App::chooseReadingWidth(ReadingWidth width) {
+    view_.readingWidth = width;
+    view_.readingValue = readingValue(prefs_, width);
+    view_.readingDpi = dpi_;
+    view_.readingScale = 0;
+    webtoonWidth_.reset();
+}
+
 bool App::canStartWebtoon() const {
     return hasImage() && !loading_ && !selectingFolder_ && !current_.empty() && image_.animationFrames < 2 &&
            (activeArchive_ ? isWebtoonPath(archiveSaveName(activeArchive_.item().name)) :
@@ -21,6 +29,7 @@ void App::beginWebtoon(bool automatic) {
             return;
         }
     }
+    chooseReadingWidth(prefs_.readingWidth);
     openingDefaultWebtoon_ = automatic;
     dismissReadingHint();
     stopAnimation();
@@ -95,8 +104,8 @@ void App::applyWebtoonLayout() {
         }
         const auto message = progress.status != ArchiveStatus::Ok ? archiveStatusMessage(progress.status) :
             progress.limited ? L"部分图片超出阅读预算，可读取的静态页不足两张。" :
-            activeArchive_ ? L"此压缩包需要至少两张静态 JPEG、PNG、WebP 或 AVIF 图片才能连续阅读。" :
-                             L"此文件夹需要至少两张静态 JPEG、PNG、WebP 或 AVIF 图片才能连续阅读。";
+            activeArchive_ ? L"此压缩包需要至少两张静态 JPEG、PNG、WebP、AVIF、PSD 或 PSB 图片才能连续阅读。" :
+                             L"此文件夹需要至少两张静态 JPEG、PNG、WebP、AVIF、PSD 或 PSB 图片才能连续阅读。";
         MessageBoxW(window, tr(message), appName, MB_ICONINFORMATION);
         return;
     }
@@ -114,8 +123,10 @@ void App::reorderWebtoon() {
 
 void App::syncWebtoonGeometry(bool keepCenter) {
     const auto size = canvasSize();
-    webtoon_->resize(size, webtoonWidth_.value_or(
-        std::min(imageSize().x, View::readingCanvasWidth(size, prefs_.readingWidth, dpi_))), keepCenter);
+    const bool relative = view_.readingWidth == ReadingWidth::Actual || view_.readingWidth == ReadingWidth::Percent;
+    const float native = relative ? Webtoon::referenceWidth : imageSize().x;
+    const float width = View::readingCanvasWidth(size, view_.readingWidth, dpi_, native, view_.readingValue);
+    webtoon_->resize(size, webtoonWidth_.value_or(width), keepCenter, relative);
 }
 
 void App::syncWebtoonPosition() {
@@ -192,8 +203,7 @@ void App::beginReading(Point image) {
     if (!reading()) {
         beforeReading_ = view_;
         view_.setMode(ZoomMode::Reading, canvasSize(), image);
-        view_.readingWidth = prefs_.readingWidth;
-        view_.readingDpi = dpi_;
+        chooseReadingWidth(prefs_.readingWidth);
         if (cachedPngSource_) hideFirstFrame();
     }
     layoutReadingHint();
@@ -221,9 +231,10 @@ void App::considerReading(const Image& image, bool ready) {
     const auto size = canvasSize();
     const Point source{static_cast<float>(image.width), static_cast<float>(image.height)};
     const auto oriented = view_.orientedSize(source);
-    const float width = View::readingCanvasWidth(size, prefs_.readingWidth, dpi_);
+    const float width = View::readingCanvasWidth(size, prefs_.readingWidth, dpi_, oriented.x,
+                                                 readingValue(prefs_, prefs_.readingWidth));
     const bool eligible = oriented.x > 0 && width > 0 && size.y > 0 &&
-        oriented.y >= oriented.x * 2.5f && oriented.y * std::min(1.0f, width / oriented.x) > size.y;
+        oriented.y >= oriented.x * 2.5f && oriented.y * (width / oriented.x) > size.y;
     if (!skipAutoReading_ && !slideshow_ && eligible && !reading() &&
         (carryReading_ || prefs_.longImageDetection == LongImageDetection::Auto))
         beginReading(source);
@@ -265,7 +276,8 @@ std::optional<ReadingScrollbar> App::readingScrollbar() const {
     }
     const float minimum = static_cast<float>(dip(30));
     if (track.height() <= minimum + dip(8)) return {};
-    const bool active = readingGrab_ || (edgePointer_ && track.contains(*edgePointer_));
+    const bool active = readingGrab_ || (edgePointer_ && track.contains(*edgePointer_) &&
+                                          !(dragging_ && isPhotoshopReading()));
     const float height = std::clamp(static_cast<float>(track.height() * size.y / (limit + size.y)),
                                     minimum, track.height() - 1);
     const float y = track.top + (track.height() - height) * static_cast<float>(readingOffset() / limit);
@@ -338,8 +350,12 @@ bool App::dragReadingScrollbar(Point point) {
     if (const auto scrollbar = readingScrollbar()) {
         const double range = scrollbar->track.height() - scrollbar->thumb.height();
         const double fraction = (point.y - *readingGrab_ - scrollbar->track.top) / range;
-        setReadingOffset(fraction * readingLimit());
-        viewportChanged();
+        const double limit = readingLimit();
+        const double target = std::clamp(fraction * limit, 0.0, limit);
+        if (panHeld() && std::abs(target - readingOffset()) < .001) return true;
+        setReadingOffset(target);
+        if (isPhotoshopReading()) panChanged();
+        else viewportChanged();
     }
     return true;
 }
@@ -348,8 +364,13 @@ bool App::releaseReadingScrollbar() {
     if (!std::exchange(readingGrab_, std::nullopt)) return false;
     if (GetCapture() == canvasWindow()) ReleaseCapture();
     updateEdgeTargets();
-    scheduleDetail();
-    invalidateCanvas();
+    if (panHeld()) {
+        if (panPending_) syncNavigator();
+        finishViewMotion();
+    } else {
+        scheduleDetail();
+        invalidateCanvas();
+    }
     return true;
 }
 

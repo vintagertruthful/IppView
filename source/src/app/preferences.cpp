@@ -57,7 +57,19 @@ struct BooleanField {
     bool Preferences::*member;
 };
 
+struct DragSpeedField {
+    const wchar_t* key;
+    unsigned Preferences::*member;
+};
+constexpr std::array dragSpeedFields{
+    DragSpeedField{L"dragPercent", &Preferences::dragPercent},
+    DragSpeedField{L"readingDragPercent", &Preferences::readingDragPercent}
+};
+static_assert(std::ranges::is_sorted(dragSpeedSteps));
+
 constexpr std::array folderSortKeys{L"explorer", L"name", L"modified", L"created", L"size", L"type"};
+constexpr std::array readingWidthKeys{L"comfortable", L"wide", L"fit", L"actual", L"percent", L"pixels", L"windowPercent"};
+static_assert(readingWidthKeys.size() == static_cast<size_t>(ReadingWidth::WindowPercent) + 1);
 constexpr std::array fields{
     BooleanField{L"vision", L"autoQr", &Preferences::qrAutoScan},
     BooleanField{L"vision", L"toolbar", &Preferences::visionToolbar},
@@ -78,6 +90,7 @@ constexpr std::array fields{
     BooleanField{L"navigation", L"sequentialBrowse", &Preferences::sequentialBrowse},
     BooleanField{L"viewer", L"pixelMode", &Preferences::pixels},
     BooleanField{L"viewer", L"freePan", &Preferences::freePan},
+    BooleanField{L"updates", L"autoUpdateCheck", &Preferences::autoUpdateCheck},
     BooleanField{L"viewer", L"defaultWebtoon", &Preferences::defaultWebtoon},
     BooleanField{L"viewer", L"customReadingWheel", &Preferences::customReadingWheel},
     BooleanField{L"viewer", L"readingScrollbar", &Preferences::readingScrollbar},
@@ -302,6 +315,69 @@ fs::path preferencesPath() {
     return installedPreferencesPath(local);
 }
 
+namespace {
+UpdateReminder readReminder(IJsonObject* root) {
+    UpdateReminder result;
+    if (!root) return result;
+    if (const auto group = section(root, L"updates")) {
+        boolean enabled{};
+        if (SUCCEEDED(group->GetNamedBoolean(HStringReference(L"autoUpdateCheck").Get(), &enabled)))
+            result.enabled = enabled != 0;
+        result.checkedAt = unsignedValue(group.Get(), L"lastCheck", UINT_MAX).value_or(0);
+        result.remindAfter = unsignedValue(group.Get(), L"remindAfter", UINT_MAX).value_or(0);
+        result.postponed = stringValue(root, L"updates", L"postponedVersion");
+        result.skipped = stringValue(root, L"updates", L"skippedVersion");
+    }
+    return result;
+}
+
+// Merge just the update fields while holding the same lock as the settings editor.
+// A second viewer started for a different image must not start a concurrent daily check.
+template<class Edit>
+bool editReminder(const fs::path& path, Edit edit) {
+    WriteLock lock;
+    if (path.empty() || !lock.held) return false;
+    Apartment apartment;
+    auto root = parse(path);
+    if (!root && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) root = makeObject();
+    ComPtr<IJsonValueStatics> values;
+    if (!root || FAILED(RoGetActivationFactory(HStringReference(RuntimeClass_Windows_Data_Json_JsonValue).Get(),
+                                                IID_PPV_ARGS(&values)))) return false;
+    const auto number = [&](const wchar_t* key, unsigned n) {
+        ComPtr<IJsonValue> value;
+        return SUCCEEDED(values->CreateNumberValue(n, &value)) && insert(root.Get(), L"updates", key, value.Get());
+    };
+    const auto text = [&](const wchar_t* key, std::wstring_view s) {
+        ComPtr<IJsonValue> value;
+        HString str;
+        return SUCCEEDED(str.Set(s.empty() ? L"" : s.data(), static_cast<UINT32>(s.size()))) &&
+            SUCCEEDED(values->CreateStringValue(str.Get(), &value)) && insert(root.Get(), L"updates", key, value.Get());
+    };
+    return edit(readReminder(root.Get()), number, text) && writeAtomically(root.Get(), path);
+}
+} // namespace
+
+UpdateReminder updateReminder(const fs::path& path) {
+    Apartment apartment;
+    return readReminder(parse(path).Get());
+}
+
+bool claimUpdateCheck(const fs::path& path, unsigned now, bool automatic) {
+    return editReminder(path, [&](const UpdateReminder& previous, auto& number, auto&) {
+        if (automatic && (!previous.enabled ||
+            (previous.checkedAt <= now && now - previous.checkedAt < 86400))) return false;
+        return number(L"lastCheck", now);
+    });
+}
+
+bool setUpdateReminder(const fs::path& path, std::wstring_view version, unsigned remindAfter) {
+    return editReminder(path, [&](const UpdateReminder&, auto& number, auto& text) {
+        return number(L"remindAfter", remindAfter) &&
+            text(L"postponedVersion", remindAfter ? version : L"") &&
+            text(L"skippedVersion", remindAfter ? L"" : version);
+    });
+}
+
 Preferences loadPreferences(const fs::path& path) {
     Preferences result;
     std::error_code error;
@@ -369,9 +445,17 @@ Preferences loadPreferences(const fs::path& path) {
     if (detection == L"off") result.longImageDetection = LongImageDetection::Off;
     else if (detection == L"auto") result.longImageDetection = LongImageDetection::Auto;
     const auto readingWidth = stringValue(root.Get(), L"viewer", L"readingWidth");
-    if (readingWidth == L"wide") result.readingWidth = ReadingWidth::Wide;
-    else if (readingWidth == L"fit") result.readingWidth = ReadingWidth::Fit;
+    for (size_t i = 0; i < readingWidthKeys.size(); ++i)
+        if (readingWidth == readingWidthKeys[i]) result.readingWidth = static_cast<ReadingWidth>(i);
     const auto viewer = section(root.Get(), L"viewer");
+    for (const auto& field : dragSpeedFields) {
+        const auto speed = unsignedValue(viewer.Get(), field.key, dragSpeedSteps.back());
+        if (speed && std::ranges::binary_search(dragSpeedSteps, *speed)) result.*field.member = *speed;
+    }
+    for (const auto& input : readingWidthInputs) {
+        const auto number = unsignedValue(viewer.Get(), input.key, input.maximum);
+        if (number && *number > 0) result.*input.member = *number;
+    }
     double speed{};
     if (viewer && SUCCEEDED(viewer->GetNamedNumber(HStringReference(L"readingWheelPercent").Get(), &speed))) {
         for (const auto step : readingWheelSteps) if (speed == step) result.readingWheelPercent = step;
@@ -516,9 +600,21 @@ bool savePreferences(const fs::path& path, const Preferences& before, const Pref
     if (before.longImageDetection != settings.longImageDetection &&
         !writeString(L"viewer", L"longImageDetection", settings.longImageDetection == LongImageDetection::Off ? L"off" :
             settings.longImageDetection == LongImageDetection::Auto ? L"auto" : L"prompt")) return false;
-    if (before.readingWidth != settings.readingWidth &&
-        !writeString(L"viewer", L"readingWidth", settings.readingWidth == ReadingWidth::Wide ? L"wide" :
-            settings.readingWidth == ReadingWidth::Fit ? L"fit" : L"comfortable")) return false;
+    if (before.readingWidth != settings.readingWidth) {
+        const auto index = static_cast<size_t>(settings.readingWidth);
+        if (index >= readingWidthKeys.size() || !writeString(L"viewer", L"readingWidth", readingWidthKeys[index]))
+            return false;
+    }
+    for (const auto& input : readingWidthInputs) {
+        const auto number = settings.*input.member;
+        if (before.*input.member != number &&
+            (!number || number > input.maximum || !writeNumber(L"viewer", input.key, number))) return false;
+    }
+    for (const auto& field : dragSpeedFields) {
+        const auto speed = settings.*field.member;
+        if (before.*field.member != speed &&
+            (!std::ranges::binary_search(dragSpeedSteps, speed) || !writeNumber(L"viewer", field.key, speed))) return false;
+    }
     if (before.wheelPages != settings.wheelPages && !writeString(L"viewer", L"mouseWheelAction", settings.wheelPages ? L"navigate" : L"zoom"))
         return false;
     if (before.readingWheelPercent != settings.readingWheelPercent) {
@@ -536,6 +632,15 @@ bool savePreferences(const fs::path& path, const Preferences& before, const Pref
         ComPtr<IJsonValue> value;
         if (FAILED(values->CreateBooleanValue(settings.*(field.member), &value)) ||
             !insert(root.Get(), field.section, field.key, value.Get())) return false;
+    }
+    // Discard the retired switch on the next normal save, preserving unrelated settings.
+    if (auto viewer = section(root.Get(), L"viewer")) {
+        ComPtr<ABI::Windows::Foundation::Collections::IMap<HSTRING, IJsonValue*>> viewerFields;
+        if (SUCCEEDED(viewer.As(&viewerFields))) {
+            const HStringReference obsolete(L"highQualityReading");
+            boolean present{};
+            if (SUCCEEDED(viewerFields->HasKey(obsolete.Get(), &present)) && present) viewerFields->Remove(obsolete.Get());
+        }
     }
     return writeAtomically(root.Get(), path);
 }

@@ -1,4 +1,9 @@
-LibRaw 0.22.3, src/demosaic/dcb_demosaic.cpp
+LibRaw 0.23.0-Snapshot202611, src/decoders/nikonhe.cpp
+
+Copyright (C) 2024 Alexey Danilchenko
+Copyright (C) 2024-2026 Alex Tutubalin, LibRaw LLC
+
+LibRaw 0.23.0-Snapshot202611, src/demosaic/dcb_demosaic.cpp
 
 /*
  *    Copyright (C) 2010,  Jacek Gozdz (cuniek@kft.umcs.lublin.pl)

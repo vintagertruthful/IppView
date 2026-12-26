@@ -138,6 +138,7 @@ void App::updateTheme() {
     for (HWND title : {outsideTitle_, insideTitle_})
         RedrawWindow(title, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     if (settings_) settings_->update(darkMode_, highContrast_);
+    if (updateBubble_.handle()) layoutUpdateBubble();
     placeOcrPane();
     editor_.update(darkMode_, highContrast_);
     if (animationBar_) animationBar_->theme(darkMode_, highContrast_);
@@ -259,8 +260,17 @@ bool App::applySettings() {
     if (cornersChanged) selectWindowCorners(prefs_.windowCorners);
     if (previous.menuDiagnostics != prefs_.menuDiagnostics)
         setMenuDiagnostics(prefs_.menuDiagnostics, configPath_);
+    if (previous.autoUpdateCheck != prefs_.autoUpdateCheck) {
+        if (!prefs_.autoUpdateCheck) {
+            KillTimer(window, updateStartupTimer);
+            updates_.cancelAutomatic();
+            refreshUpdates();
+        } else scheduleUpdateCheck();
+    }
     if (previous.language != prefs_.language) {
         setUiLanguage(prefs_.language);
+        updates_.localize();
+        refreshUpdates();
         placeOcrPane();
         editor_.update(darkMode_, highContrast_);
         syncButtons();
@@ -308,6 +318,11 @@ bool App::applySettings() {
         previous.canvasChecker != prefs_.canvasChecker || previous.borderlessBackground != prefs_.borderlessBackground ||
         previous.srgbFallback != prefs_.srgbFallback)
         refresh();
+    if (previous.readingWidth != prefs_.readingWidth || previous.readingPercent != prefs_.readingPercent ||
+        previous.readingPixels != prefs_.readingPixels || previous.readingWindowPercent != prefs_.readingWindowPercent) {
+        if (reading() && !readingLocked_) setReadingWidth(prefs_.readingWidth);
+        if (settings_) settings_->refreshValues();
+    }
     if (previous.longImageDetection != prefs_.longImageDetection) {
         dismissReadingHint();
         if (hasImage() && prefs_.longImageDetection != LongImageDetection::Off) {
@@ -348,6 +363,7 @@ bool App::applySettings() {
     }
     if (cacheChanged && prefs_.cache == CacheMode::Disabled) {
         clearIppStillDetailCache();
+        readingPixels_.reset();
         image_.ippStillSource.reset();
         if (image_.regionDecoder == RegionDecoder::IppStill) {
             clearDetail();
@@ -423,12 +439,19 @@ bool App::applySettings() {
     return saved;
 }
 
-void App::openSettings() {
+void App::openSettings(bool showUpdates) {
     if (!settings_) {
         settings_ = std::make_unique<SettingsWindow>(prefs_, configPath_, [this] { return applySettings(); });
         settings_->update(darkMode_, highContrast_);
+        settings_->setUpdateHandler([this](UpdateAction action, HWND owner) { updateAction(action, owner); });
+        settings_->setUpdateView(updates_.view());
     }
-    settings_->open(window, canvas);
+    if (showUpdates) {
+        updates_.dismiss(true);
+        refreshUpdates();
+        settings_->openUpdates(window, canvas);
+    }
+    else settings_->open(window, canvas);
 }
 
 } // namespace ippview::viewer

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(IppView VERSION 0.5.12 LANGUAGES C CXX RC)
+project(IppView VERSION 0.5.13 LANGUAGES C CXX RC)
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     message(FATAL_ERROR "IppView development builds require the x64 MSVC toolchain.")
 endif()
@@ -44,8 +44,14 @@ elseif(NOT IPPVIEW_EDITION STREQUAL "Win11")
     message(FATAL_ERROR "IPPVIEW_EDITION must be Win10 or Win11")
 endif()
 
-set_property(SOURCE src/windows/file_associations.cpp APPEND PROPERTY
+set_property(SOURCE src/windows/file_associations.cpp src/windows/github_update.cpp src/windows/portable_update.cpp
+    APPEND PROPERTY
     COMPILE_DEFINITIONS "IPPVIEW_EDITION_NAME=L\"${IPPVIEW_EDITION}\"")
+
+set_property(SOURCE src/app/updates.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS "IPPVIEW_VERSION_STRING=L\"${PROJECT_VERSION}\"")
+set_property(SOURCE src/resources/ippview.rc APPEND PROPERTY
+    COMPILE_DEFINITIONS "IPPVIEW_EDITION_NAME=\"${IPPVIEW_EDITION}\"")
 
 add_executable(ippview WIN32
     src/app/main.cpp
@@ -69,6 +75,11 @@ add_executable(ippview WIN32
     src/app/app_startup.cpp
     src/app/app_viewport.cpp
     src/app/app_vision.cpp
+    src/app/updates.cpp
+    src/app/app_updates.cpp
+    src/ui/update_bubble.cpp
+    src/windows/github_update.cpp
+    src/windows/portable_update.cpp
     src/app/app_window.cpp
     src/app/launch.cpp
     src/app/probe.cpp

@@ -16,7 +16,10 @@ struct ProbeOptions {
     bool rawFull{}, linearColor{}, animation{}, source{};
 };
 
+enum class SmokeUpdate { None, Available, Timeout };
+
 struct SmokeOptions {
+    SmokeUpdate update{};
     fs::path report, detailBgra;
     bool detail{}, fourK{}, waitForDrop{}, hold{};
 };

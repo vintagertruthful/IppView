@@ -1,5 +1,6 @@
 #include "app.h"
 #include "file_associations.h"
+#include "portable_update.h"
 #include "windows_compat.h"
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -97,6 +98,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     std::unique_ptr<wchar_t*, decltype(&LocalFree)> arguments(
         CommandLineToArgvW(GetCommandLineW(), &count), LocalFree);
     if (!arguments || count < 1) return 2;
+    if (count == 2) {
+        if (const auto result = portableUpdateCommand(arguments.get()[1])) return *result;
+    }
     if (count == 2 || (count == 3 && std::wstring_view(arguments.get()[2]) == L"--win10-1507")) {
         if (count == 3) forceWindows10Baseline();
         if (const auto result = associationCommand(arguments.get()[1])) return *result;

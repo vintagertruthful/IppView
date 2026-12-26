@@ -252,6 +252,7 @@ void App::layout(bool resizeWindow) {
         updateThumbnailStrip();
     }
     layoutToolbar(width, barHeight);
+    if (updateBubble_.handle()) layoutUpdateBubble();
     updateBorderlessTitle();
     if (animationBar_) {
         std::optional<int> fixedBottomEdge;

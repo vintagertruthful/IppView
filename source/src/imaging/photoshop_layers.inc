@@ -27,10 +27,34 @@ struct PsdBox {
     }
 };
 
+// All layer bounds, clipping and masks share one sampling grid. Translate
+// document-space edges by finding the first sample on or beyond each edge.
+struct PsdGrid {
+    std::vector<unsigned> columns, rows;
+
+    PsdGrid(ImageRegion area, const DecodeRequest* tile) {
+        if (!tile) return;
+        const auto [width, height] = photoshopTileSize(area, *tile, 8);
+        if (width == area.width && height == area.height) return;
+        columns.resize(width);
+        rows.resize(height);
+        for (unsigned i = 0; i < width; ++i) columns[i] = area.x + sampleCenter(i, area.width, width);
+        for (unsigned i = 0; i < height; ++i) rows[i] = area.y + sampleCenter(i, area.height, height);
+    }
+
+    PsdBox project(PsdBox box) const {
+        if (columns.empty()) return box;
+        const auto edge = [](const auto& samples, std::int64_t value) {
+            return std::lower_bound(samples.begin(), samples.end(), value) - samples.begin();
+        };
+        return {edge(rows, box.top), edge(columns, box.left), edge(rows, box.bottom), edge(columns, box.right)};
+    }
+};
+
 struct PsdLayer {
     struct Channel { int id; size_t length; Bytes data; };
     std::vector<Channel> channels;
-    PsdBox box, mask;
+    PsdBox box, mask, original;
     std::string_view blend;
     unsigned opacity{}, divider{}, background{}, maskFlags{};
     bool visible{}, clipped{}, masked{}, unsupported{}, blendClips{true}, needsBackdrop{};
@@ -114,50 +138,36 @@ struct PsdLayer {
     }
 };
 
-bool psdPlane(Bytes bytes, PsdBox box, PsdBox crop, unsigned countBytes,
-              std::uint8_t* out, unsigned stride, const auto& cancelled) {
+bool psdPlane(Bytes bytes, PsdBox box, PsdBox crop, unsigned countBytes, const PsdGrid& grid,
+              std::uint8_t* out, unsigned stride, const auto& cancelled, size_t& planeWork) {
     const auto w = box.width(), h = static_cast<size_t>(box.bottom - box.top);
     Input raw{bytes};
     const auto compression = raw.be(2);
     Input lengths{compression == 1 ? raw.take(h * countBytes) : Bytes{}};
-    if (!raw.valid || compression > 3) return false;
-    std::vector<std::uint8_t> expanded(compression ? w : 0);
-#ifdef IPPVIEW_STREAM_CODECS
-    PhotoshopZip zip;
-    if (compression >= 2 && (raw.rest.size() > UINT32_MAX || !zip.open(raw.rest))) return false;
-#else
-    if (compression >= 2) return false;
-#endif
-    const auto area = box.intersect(crop);
-    for (auto y = box.top; y < box.bottom; ++y) {
-        if (cancelled()) return false;
-        Bytes row;
-        if (compression == 0) row = raw.take(w);
-        else if (compression == 1) {
-            const auto encoded = raw.take(lengths.be(countBytes));
-            if (!raw.valid || !lengths.valid) return false;
-            if (area.empty() || y < area.top || y >= area.bottom) continue;
-            if (!unpackBits({encoded}, expanded)) return false;
-            row = expanded;
+    if (!raw.valid || compression > 3 || (!compression && raw.rest.size() < box.pixels())) return false;
+    const auto area = grid.project(box).intersect(crop);
+    // Raw and PackBits skip unneeded pixels or rows. A ZIP plane must
+    // decompress fully even when one small tile intersects the layer.
+    planeWork += compression >= 2 ? box.pixels() : compression == 1 && !area.empty() ?
+        w * static_cast<size_t>(area.bottom - area.top) : area.pixels();
+    if (planeWork > compatiblePixelLimit * 16) return false;
+    PhotoshopRows rows{raw, lengths, static_cast<unsigned>(compression), countBytes, w, false};
+    if (!rows.open()) return false;
+    if (area.empty()) return rows.finish(h, cancelled);
+    for (auto dy = area.top; dy < area.bottom; ++dy) {
+        const auto y = grid.rows.empty() ? dy : grid.rows[static_cast<size_t>(dy)];
+        const auto row = rows.read(static_cast<size_t>(y - box.top), 8, cancelled);
+        if (row.size() != w) return false;
+        auto* p = out + crop.index(area.left, dy) * stride;
+        if (grid.columns.empty()) {
+            const auto* src = row.data() + static_cast<size_t>(area.left - box.left);
+            for (size_t x = 0; x < area.width(); ++x) p[stride * x] = src[x];
+        } else {
+            for (auto x = area.left; x < area.right; ++x, p += stride)
+                *p = row[static_cast<size_t>(grid.columns[static_cast<size_t>(x)] - box.left)];
         }
-#ifdef IPPVIEW_STREAM_CODECS
-        else {
-            if (!zip.row(expanded)) return false;
-            if (compression == 3)
-                for (size_t x = 1; x < w; ++x) expanded[x] += expanded[x - 1];
-            row = expanded;
-        }
-#endif
-        if (!raw.valid || !lengths.valid || row.size() != w) return false;
-        if (area.empty() || y < area.top || y >= area.bottom) continue;
-        auto* p = out + crop.index(area.left, y) * stride;
-        const auto* src = row.data() + static_cast<size_t>(area.left - box.left);
-        for (size_t x = 0; x < area.width(); ++x) p[stride * x] = src[x];
     }
-#ifdef IPPVIEW_STREAM_CODECS
-    if (compression >= 2 && !zip.finish()) return false;
-#endif
-    return true;
+    return rows.finish(h, cancelled);
 }
 
 struct PsdSurface {
@@ -193,8 +203,10 @@ struct PsdSurface {
     }
 };
 
-bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatiblePixels& image, const auto& cancelled) {
-    const PsdBox canvas{area.y, area.x, area.y + area.height, area.x + area.width};
+bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatiblePixels& image, const auto& cancelled,
+                     const DecodeRequest* tile = nullptr) {
+    const PsdGrid grid(area, tile);
+    const auto canvas = grid.project({area.y, area.x, area.y + area.height, area.x + area.width});
     const auto count = doc.info.layers;
     if (doc.info.channels < 3 || doc.info.bits != 8 || doc.info.mode != 3 || !count || count > 256 ||
         canvas.pixels() > compatiblePixelLimit) return false;
@@ -207,6 +219,8 @@ bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatibleP
     for (size_t i = 0; i < layers.size(); ++i) {
         auto& layer = layers[i];
         if (cancelled() || !layer.read(records, lengthBytes)) return false;
+        layer.original = layer.box;
+        layer.box = grid.project(layer.box);
         if (layer.divider == 3) {
             layer.box = {};
             layer.unsupported = false;
@@ -235,7 +249,8 @@ bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatibleP
     if (!records.valid || cancelled()) return false;
 
     const unsigned countBytes = lengthBytes / 2;
-    size_t work{};
+    size_t work{}, planeWork{};
+    const auto scratchLimit = tile ? webtoonPageByteLimit / 4 : compatiblePixelLimit;
     const auto raster = [&](const PsdLayer& layer, PsdSurface& surface) {
         std::array<Bytes, 5> planes{};
         for (const auto& c : layer.channels) {
@@ -247,16 +262,16 @@ bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatibleP
         if (!layer.divider) {
             for (unsigned c = 1; c <= 4; ++c) {
                 if (c == 1 && planes[c].empty()) continue;
-                if (!psdPlane(planes[c], layer.box, surface.box, countBytes,
-                              surface.bgra.data() + (4 - c), 4, cancelled)) return false;
+                if (!psdPlane(planes[c], layer.original, surface.box, countBytes, grid,
+                              surface.bgra.data() + (4 - c), 4, cancelled, planeWork)) return false;
             }
         }
         if (layer.masked) {
-            work += layer.mask.pixels();
+            work += tile ? surface.box.pixels() : layer.mask.pixels();
             if (work > compatiblePixelLimit * 4) return false;
             std::vector<std::uint8_t> mask(surface.box.pixels(), static_cast<std::uint8_t>(layer.background));
-            if (!layer.mask.empty() && !psdPlane(planes[0], layer.mask, surface.box, countBytes,
-                                                 mask.data(), 1, cancelled)) return false;
+            if (!layer.mask.empty() && !psdPlane(planes[0], layer.mask, surface.box, countBytes, grid,
+                                                 mask.data(), 1, cancelled, planeWork)) return false;
             for (size_t i = 0; i < mask.size(); ++i) {
                 if (!(i & 65535) && cancelled()) return false;
                 auto& a = surface.bgra[i * 4 + 3];
@@ -293,8 +308,8 @@ bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatibleP
             PsdSurface src{base.box.intersect(dest.box), {}};
             if (src.box.empty()) continue;
             const auto pixels = src.box.pixels();
-            work += base.box.pixels();
-            if (work > compatiblePixelLimit * 4 || live + pixels > compatiblePixelLimit) return false;
+            work += tile ? pixels : base.box.pixels();
+            if (work > compatiblePixelLimit * 4 || live + pixels > scratchLimit) return false;
             src.bgra.resize(pixels * 4, folder ? 0 : 255);
             if (folder && !self(self, children, folder, src, live + pixels)) return false;
             if (!raster(base, src)) return false;
@@ -304,9 +319,9 @@ bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatibleP
                 if (clip.unsupported) return false;
                 PsdSurface overlay{clip.box.intersect(src.box), {}};
                 if (overlay.box.empty()) continue;
-                work += clip.box.pixels();
+                work += tile ? overlay.box.pixels() : clip.box.pixels();
                 if (work > compatiblePixelLimit * 4 ||
-                    live + pixels + overlay.box.pixels() > compatiblePixelLimit) return false;
+                    live + pixels + overlay.box.pixels() > scratchLimit) return false;
                 overlay.bgra.resize(overlay.box.pixels() * 4, 255);
                 if (!raster(clip, overlay) || !src.draw(overlay, clip, true, cancelled)) return false;
             }
@@ -321,8 +336,8 @@ bool photoshopLayers(const PhotoshopDocument& doc, ImageRegion area, CompatibleP
         if ((i & 65535) == 3 && cancelled()) return false;
         if (result.bgra[i] != 255) { alpha = true; break; }
     }
-    image.w = area.width;
-    image.h = area.height;
+    image.w = static_cast<unsigned>(canvas.width());
+    image.h = static_cast<unsigned>(canvas.bottom - canvas.top);
     image.alpha = alpha;
     image.bgra = std::move(result.bgra);
     const auto profile = doc.profile;

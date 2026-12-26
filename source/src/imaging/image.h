@@ -186,6 +186,7 @@ struct DecodeRequest {
     bool speculative{}; // No full sensor or oversized still decode for read-ahead and thumbnails.
     bool deferGainMap{};
     bool ippStillSingleFrame{}; // Reopen the presentation track for full-size output, not its cover item.
+    bool thumbnail{}; // A visible strip item can request a bounded JPEG coefficient pass.
 };
 
 struct DecodeTiming {
@@ -242,6 +243,7 @@ struct RegionRequest {
     bool webtoonLimited{};
     PhotoshopSource photoshopSource{};
     bool photoshopWhiteMatte{};
+    bool photoshopWebtoon{};
 };
 
 struct RegionResult {
@@ -253,6 +255,8 @@ struct RegionResult {
     IppStillDetailStatus ippStillStatus{};
     bool ippStillReusedSource{};
     std::shared_ptr<const heif_view::BgraSource> ippStillSource;
+    PhotoshopSource photoshopSource{};
+    bool photoshopWhiteMatte{};
 };
 
 struct PngCacheRequest {

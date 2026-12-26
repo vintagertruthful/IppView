@@ -218,7 +218,8 @@ void App::paintDropCue(HDC dc, RECT rect) {
 CanvasMotion App::canvasMotion() const {
     if (wheelZoom_) return CanvasMotion::Wheel;
     if (!viewInMotion()) return CanvasMotion::Still;
-    if (panHeld() && dragging_ && !reading() && !loading_ && image_.animationFrames < 2) return CanvasMotion::Pan;
+    if (panHeld() && (dragging_ || readingGrab_) && !loading_ && image_.animationFrames < 2 &&
+        (!reading() || isPhotoshopReading())) return CanvasMotion::Pan;
     return CanvasMotion::Moving;
 }
 
@@ -240,7 +241,7 @@ bool App::drawCanvas() {
     const float opacity = detailOpacity();
     const bool transparent = renderer_->transparent();
     const bool strip = inWebtoon();
-    if (strip) webtoon_->collect(*renderer_, webtoonDraw_);
+    if (strip) webtoon_->collect(*renderer_, webtoonDraw_, limitedCpu_);
     const auto vision = visionMarks();
     const auto grip = readingActivePanel_ && !readingExpanded_ && !visionCrop_ && prefs_.readingTools != ReadingToolsMode::Timed ?
         std::optional{ReadingGrip{readingGripBounds(), readingDock().second,
@@ -282,6 +283,20 @@ void App::framePresented(float opacity) {
     if (!wheelZoom_) wheelFramePending_ = false;
     if (smoke_.hold) {
         ++smokeFrameCount_;
+        if (reading() && readingOffset() != smokeReadingOffset_) {
+            smokeReadingOffset_ = readingOffset();
+            ++smokeReadingFrames_;
+            if (inWebtoon()) {
+                if (!webtoonDraw_.empty() && std::ranges::all_of(webtoonDraw_, [](const auto& tile) {
+                    return tile.bitmap != nullptr;
+                })) ++smokeReadingCovered_;
+            } else {
+                const float required = std::min(1.f, view_.scale(canvasSize(), imageSize()));
+                if (previewDensity() >= required || (activeDetail_ && opacity >= 1 &&
+                    activeDetail_->density() + .001f >= required &&
+                    activeDetail_->source.contains(visibleSource(canvasSize())))) ++smokeReadingCovered_;
+            }
+        }
         if (smokeDisplayFrameMs_ < 0)
             smokeDisplayFrameMs_ = std::chrono::duration<double, std::milli>(Clock::now() - smokeDisplayChange_).count();
     }
@@ -654,6 +669,10 @@ void App::paintButton(HWND button, HDC dc, RECT rect) {
     const COLORREF ink = disabled ? colors_.disabled : highlight ? colors_.accentText :
         id == DeletePicture ? colors_.danger : selected || down ? colors_.accent : colors_.text;
     drawChromeGlyph(dc, rect, id == SlideShow && slideshow_ ? Glyph::Stop : tool.glyph, dpi_, ink, background);
+    if (id == Options && updates_.hasBadge() && prefs_.autoUpdateCheck) {
+        const auto dot = RECT{rect.right - dip(10), rect.top + dip(2), rect.right - dip(2), rect.top + dip(10)};
+        roundChrome(dc, dot, dip(8), colors_.accent, background);
+    }
     if (highContrast_ && selected) drawSelectionMark(dc, rect, dip(1), ink);
     drawKeyboardFocus(button, dc, rect, ink);
 }
