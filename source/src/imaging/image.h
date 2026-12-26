@@ -3,6 +3,7 @@
 #include "image_archive.h"
 #include "disk_cache.h"
 #include "file_interaction.h"
+#include "win_handle.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -22,6 +23,7 @@
 struct IWICImagingFactory;
 struct IWICBitmapDecoder;
 struct IppViewSvg;
+struct JpegRead;
 
 namespace ippview {
 
@@ -47,6 +49,14 @@ struct JxlTimeline;
 struct LinearPixels;
 namespace heif_view { class BgraSource; }
 struct HeifGainMap;
+
+// The serial detail worker can rerender buffered progressive scans. Do
+// not share this mutable decoder with read-ahead or auxiliary workers.
+struct JpegScans {
+    std::optional<FileRevision> revision;
+    WinHandle scratch;
+    std::unique_ptr<JpegRead, void(*)(JpegRead*)> decoder;
+};
 
 struct PixelBuffer {
     unsigned width{};
@@ -112,6 +122,7 @@ struct Image {
     bool hasEmbeddedIcc{};
     bool quarterJpegPreview{};
     bool progressiveJpeg{};
+    bool jpegScansUnavailable{};
     bool scaledOnly{};
     RegionDecoder regionDecoder{};
     unsigned exifOrientation{1};
@@ -129,6 +140,7 @@ struct Image {
     PixelBuffer preview;
     std::shared_ptr<PngRowCache> pngRows;
     std::shared_ptr<PngRowCache> pngViewportRows;
+    std::shared_ptr<JpegScans> jpegScans;
     bool decodedColor{};
     bool toneMapped{};
     bool hdrScaleUnknown{};
@@ -190,6 +202,7 @@ struct DecodeRequest {
     bool deferGainMap{};
     bool ippStillSingleFrame{}; // Reopen the presentation track for full-size output, not its cover item.
     bool thumbnail{}; // A visible strip item can request a bounded JPEG coefficient pass.
+    bool retainJpegScans{};
 };
 
 struct DecodeTiming {
@@ -247,6 +260,8 @@ struct RegionRequest {
     PhotoshopSource photoshopSource{};
     bool photoshopWhiteMatte{};
     bool photoshopWebtoon{};
+    bool retainJpegScans{};
+    std::shared_ptr<JpegScans> jpegScans;
 };
 
 struct RegionResult {
@@ -260,6 +275,7 @@ struct RegionResult {
     std::shared_ptr<const heif_view::BgraSource> ippStillSource;
     PhotoshopSource photoshopSource{};
     bool photoshopWhiteMatte{};
+    std::shared_ptr<JpegScans> jpegScans;
 };
 
 struct PngCacheRequest {

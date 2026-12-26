@@ -660,7 +660,13 @@ private:
     float previewDensity() const;
     bool expensivePngDetail() const;
     bool viewInMotion() const { return viewMotionUntil_ != Clock::time_point{}; }
-    bool deferProgressiveDetail() const { return image_.progressiveJpeg && !reading() && viewInMotion(); }
+    bool useProgressiveScans() const {
+        return image_.progressiveJpeg && !image_.jpegScansUnavailable && !image_.toneMapped &&
+               !image_.decodedColor && prefs_.cache != CacheMode::Disabled;
+    }
+    bool deferProgressiveDetail() const {
+        return image_.progressiveJpeg && !useProgressiveScans() && !reading() && viewInMotion();
+    }
     bool panHeld() const { return viewMotionUntil_ == Clock::time_point::max(); }
     void beginViewMotion();
     bool cancelViewMotion();

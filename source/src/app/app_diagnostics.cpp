@@ -74,6 +74,8 @@ void App::checkSmoke() {
             if (settings_) settings_->writeDiagnostics(report);
             fprintf(report, "progressiveJpeg=%d\njpegDetailRequests=%llu\n", image_.progressiveJpeg,
                     static_cast<unsigned long long>(smokeJpegDetailRequests_));
+            fprintf(report, "jpegScansRetained=%d\njpegScansOnDisk=%d\n", bool(image_.jpegScans),
+                    image_.jpegScans && image_.jpegScans->scratch);
             fprintf(report, "readingFrames=%u\nreadingCovered=%u\nreadingRequests=%u\nreadingDecodeMs=%.2f\n",
                     smokeReadingFrames_, smokeReadingCovered_, smokeReadingRequests_, smokeReadingDecodeMs_);
             fprintf(report, "collectionIndex=%zu\ncollectionCount=%zu\nthumbnailIndex=%zu\nanimationIndex=%u\n",

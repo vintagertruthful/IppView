@@ -680,7 +680,7 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
                         PngStreamOptions png = {}, std::span<const std::uint8_t> bytes = {},
                         const ArchiveTempImage* temp = nullptr, const IppViewJpegSource* growing = nullptr,
                         StreamFile* gainReader = nullptr, StreamWork work = StreamWork::Bounded,
-                        bool* progressive = nullptr) {
+                        bool* progressive = nullptr, std::shared_ptr<JpegScans>* jpegScans = nullptr) {
     PixelBuffer pixels;
     struct ReadContext {
         const std::atomic<std::uint64_t>& latest;
@@ -855,6 +855,15 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
         return value.latest.load(std::memory_order_relaxed) != value.expected;
     };
     bool ok = false;
+    JpegRead* retained{};
+    std::optional<FileRevision> scanRevision;
+    if (jpegScans) {
+        if (*jpegScans && region) {
+            ok = ippview_read_jpeg_scans((*jpegScans)->decoder.get(), &stream, region) != 0;
+            if (!ok && !stream.cancelled(stream.context)) jpegScans->reset();
+        }
+        if (!*jpegScans) stream.retain_jpeg_scans = &retained;
+    }
     if (growing) ok = ippview_read_jpeg_stream(growing, &stream) != 0;
     if (region && cache && cache->covers(*region)) {
         PngRowCache::Reader reader(*cache);
@@ -897,9 +906,19 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
                 static_cast<ReadContext*>(context)->cache->store(y, row, bytes);
             };
         }
+        if (stream.retain_jpeg_scans && !temp) {
+            scanRevision = fileRevision(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file.get()))));
+            if (!scanRevision) stream.retain_jpeg_scans = nullptr;
+        }
         ok = decoder == RegionDecoder::Jpeg ? ippview_read_jpeg(file.get(), &stream, region) :
                                               ippview_read_png(file.get(), &stream, region);
         if (ok && gainReader) *gainReader = std::move(file);
+    }
+    if (retained) {
+        // The delete-on-close scratch handle must outlive the coefficient
+        // store, but the large decode lock belongs to this call only.
+        *jpegScans = std::make_shared<JpegScans>(JpegScans{
+            scanRevision, std::move(read.scratch), {retained, ippview_free_jpeg_scans}});
     }
     if (progressive) *progressive = stream.jpeg_progressive != 0;
     if (stream.jpeg_timing) {
@@ -1273,6 +1292,8 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
         !archiveParallel->preview.pixels.bgra.empty();
     if (timing) timing->archiveParallelUsed = useParallel;
     const bool wantGain = decoder == RegionDecoder::Jpeg && request.advancedColor;
+    const bool retainScans = decoder == RegionDecoder::Jpeg && request.retainJpegScans && needsRows &&
+                             !request.speculative && !request.thumbnail && !request.jpegQuickOnly;
     StreamFile gainReader(nullptr, fclose);
     auto result = useParallel ? std::move(archiveParallel->preview) :
         readStream(request.path, latest, request.generation, decoder, profile != nullptr,
@@ -1284,7 +1305,8 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
                               profile != nullptr},
                              bytes, image.archiveTemp.get(), nullptr, wantGain ? &gainReader : nullptr,
                              request.thumbnail ? StreamWork::Thumbnail :
-                             request.speculative ? StreamWork::Bounded : StreamWork::Display, &progressive);
+                             request.speculative ? StreamWork::Bounded : StreamWork::Display, &progressive,
+                             retainScans ? &image.jpegScans : nullptr);
     if (result.pixels.bgra.empty()) return false;
     const auto transformStart = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!result.quarterJpegPreview) quickFit = {};
@@ -1307,6 +1329,7 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
     image.decodedColor = result.mappedColor;
     image.toneMapped = result.toneMapped ||
         (decoder == RegionDecoder::Jpeg && image.preview.linear && image.preview.linear->hdr);
+    if (image.toneMapped || image.decodedColor) image.jpegScans.reset();
     image.exifOrientation = orient;
     image.width = orient >= 5 ? height : width;
     image.height = orient >= 5 ? width : height;
@@ -1369,13 +1392,15 @@ RegionResult readStreamRegion(const RegionRequest& request, const std::atomic<st
     }
     const bool native = request.advancedColor && request.decoder == RegionDecoder::Png;
     const bool wantGain = request.advancedColor && request.decoder == RegionDecoder::Jpeg;
+    auto scans = request.jpegScans;
     StreamFile gainReader(nullptr, fclose);
     auto result = readStream(request.path, latest, request.generation, request.decoder,
                              profile != nullptr, limits, &region, native ? nullptr : request.pngRows.get(),
                              false, capture.get(), false, nullptr, false,
                              {.allowUnmanaged = true, .mapColor = request.embeddedIcc, .captureLinear = native,
                               .mapJpegCmyk = request.mapJpegCmyk}, bytes, request.archiveTemp.get(),
-                             nullptr, wantGain ? &gainReader : nullptr, StreamWork::Display);
+                             nullptr, wantGain ? &gainReader : nullptr, StreamWork::Display, nullptr,
+                             request.retainJpegScans && !wantGain ? &scans : nullptr);
     if (wantGain) {
         result.pixels.linear = jpegGainPlane(std::move(gainReader), bytes, request.fileBytes,
             latest, request.generation, result.pixels, region, profile.Get(), true);
@@ -1385,7 +1410,9 @@ RegionResult readStreamRegion(const RegionRequest& request, const std::atomic<st
         !transformStreamPixels(factory.Get(), profile.Get(), request.exifOrientation, result,
                                nativeRegionByteLimit)) return {};
     if (capture && !capture->seal(result.alpha)) capture.reset();
-    return {std::move(result.pixels), std::move(capture)};
+    RegionResult output{std::move(result.pixels), std::move(capture)};
+    output.jpegScans = std::move(scans);
+    return output;
 }
 #endif
 
@@ -3523,6 +3550,7 @@ RegionResult readImageRegion(const RegionRequest& request, const std::atomic<std
         if (request.archiveData) return request.archiveData->size() == request.fileBytes;
         if (request.archiveTemp) return request.archiveTemp->size() == request.fileBytes;
         if (request.ippStillRevision) return fileRevision(request.path) == request.ippStillRevision;
+        if (request.jpegScans) return fileRevision(request.path) == request.jpegScans->revision;
         return sameSourceRevision(request.path, request.fileBytes, request.modified);
     };
     if (!current()) return {};

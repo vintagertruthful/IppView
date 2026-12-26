@@ -717,6 +717,7 @@ void App::applySourceRevision() {
         !samePath(request.path, current_)) return;
     const PictureRevision displayed{image_.fileBytes, image_.modified};
     const bool matchesDisplayed = revision && revision->picture == displayed &&
+        (!image_.jpegScans || image_.jpegScans->revision == revision->file) &&
         (!image_.ippStillRevision || revision->file == *image_.ippStillRevision);
     if (!revision || (matchesDisplayed && (!sourceRevision_ || *sourceRevision_ == *revision))) {
         if (revision) {

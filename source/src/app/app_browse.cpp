@@ -168,6 +168,7 @@ DecodeRequest App::previewRequest(const fs::path& file, unsigned page, bool pres
     request.retainIppStillSource = prefs_.cache != CacheMode::Disabled;
     request.retainRawRows = true;
     request.retainJxlRows = prefs_.cache != CacheMode::Disabled;
+    request.retainJpegScans = prefs_.cache != CacheMode::Disabled;
     if (request.diskCache) request.diskOptions = configuredDiskCache();
     if (jpegQuarterPreview_ && !preserveView && !borderless_) {
         request.jpegFitWidth = static_cast<unsigned>(size.x);
@@ -199,6 +200,7 @@ void App::rememberPreview(DecodeRequest request, DecodedPreview preview, bool pr
     preview.image.nativeRows.reset();
     preview.image.pngRows.reset();
     preview.image.pngViewportRows.reset();
+    preview.image.jpegScans.reset();
     // A quick reversal benefits from the same single-slot handoff as a
     // completed read-ahead. The source still owns its global reservation.
     // A speculative grid must not displace a useful source on the way back.

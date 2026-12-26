@@ -358,6 +358,7 @@ bool App::applySettings() {
         clearIppStillDetailCache();
         readingPixels_.reset();
         image_.ippStillSource.reset();
+        image_.jpegScans.reset();
         if (image_.regionDecoder == RegionDecoder::IppStill) {
             clearDetail();
             scheduleDetail();
