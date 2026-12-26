@@ -236,7 +236,9 @@ void ThumbnailStrip::update(size_t selected, bool autoExif, bool embeddedIcc, bo
     ready_ = ready;
     if (!visible_) return;
     if (!ready_) {
-        cancel();
+        // Don't restart visible neighbours on every click. arrange() drops
+        // off-screen work and requestNext() waits for the foreground image.
+        for (auto& slot : slots_) if (slot.pending == selected_) slot.cancel();
         cancelRefresh();
     }
     if (current && !current->bgra.empty() && selected_ < count_()) {
