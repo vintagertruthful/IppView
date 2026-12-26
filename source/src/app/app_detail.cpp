@@ -208,6 +208,7 @@ void App::clearSourceCaches() {
     diskDetailHits_ = 0;
     cancelPngCache();
     clearDetail();
+    image_.jpegScans.reset();
     clearIppStillDetailCache();
 }
 

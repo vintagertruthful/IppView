@@ -855,13 +855,17 @@ static int budget_jpeg_scans(j_decompress_ptr decoder, const struct IppViewStrea
         MEMORYSTATUSEX memory = {0};
         memory.dwLength = sizeof(memory);
         const uint64_t dc_bytes = coefficients / DCTSIZE2;
-        uint64_t resident = bytes + (dc_bytes < store->dc_left ? dc_bytes : store->dc_left);
+        uint64_t markers = 0;
         for (jpeg_saved_marker_ptr marker = decoder->marker_list; marker; marker = marker->next)
-            resident += sizeof(*marker) + (uint64_t)marker->data_length + 64;
+            markers += sizeof(*marker) + (uint64_t)marker->data_length + 64;
+        // A 24 MP 4:4:4 image already needs about 140 MiB of coefficients.
+        // Use the existing large-decode ceiling with stricter headroom for
+        // retention. Don't pin oversized marker payloads with the image.
+        const uint64_t resident = bytes + (dc_bytes < store->dc_left ? dc_bytes : store->dc_left) + markers;
         ((struct JpegRead*)decoder->client_data)->retainable =
-            resident <= (128u << 20) && store->size <= (2ull << 30) &&
+            markers <= (4u << 20) && resident <= large_limit && store->size <= (2ull << 30) &&
             GlobalMemoryStatusEx(&memory) && memory.dwMemoryLoad < 85 &&
-            resident <= memory.ullAvailPhys / 12 && resident <= memory.ullAvailPageFile / 12;
+            resident <= memory.ullAvailPhys / 16 && resident <= memory.ullAvailPageFile / 16;
     }
     return 1;
 }
