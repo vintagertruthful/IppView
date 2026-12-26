@@ -208,6 +208,7 @@ void App::clearSourceCaches() {
     diskDetailHits_ = 0;
     cancelPngCache();
     clearDetail();
+    image_.jpegScans.reset();
     clearIppStillDetailCache();
 }
 
@@ -431,14 +432,14 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
 void App::queueDetail(DetailRegion requested, DetailRegion needed, ImageRegion visible,
                       DetailPlanFlags flags, bool cachedRows, UINT delay) {
     const bool photoshopReading = reading() && image_.regionDecoder == RegionDecoder::Photoshop;
-    // A progressive crop needs every scan of the image. Keep drawing the preview
-    // and cached crops until the pointer pauses. Mouse-up schedules immediately.
+    // Without a reusable source every progressive crop needs all scans.
+    // Only those decodes need to wait for the end of a gesture.
     const bool deferProgressive = deferProgressiveDetail();
     if (pendingDetail_) {
         const auto action = pendingDetail_->action(needed, visible, flags.moving || photoshopReading, delay);
         // Changing the crop must not restart a whole-image decode.
         // Navigation and source replacement still cancel it via clearDetail().
-        if (image_.nativeRows &&
+        if ((image_.nativeRows || (useProgressiveScans() && !image_.jpegScans)) &&
             (action == PendingAction::Cancel || action == PendingAction::RefreshAfterCompletion)) {
             pendingDetail_->refreshAfterCompletion = true;
             return;
@@ -516,6 +517,10 @@ void App::requestDetail() {
     request.outputHeight = detail.height;
     request.retainPngRows = detail.bytes() <= regionByteLimit && prefs_.cache == CacheMode::Memory &&
                             image_.regionDecoder == RegionDecoder::Png;
+    if (useProgressiveScans()) {
+        request.retainJpegScans = true;
+        request.jpegScans = image_.jpegScans;
+    }
     // A temporary SDR comparison must not replace the HDR crop with an SDR-only cache entry.
     const bool hdrDetail = hdrRequested_ && canOutputHdr() && supportsLinearDetail(image_);
     request.advancedColor = (ippStill || hdrDetail) ? renderer_->hasLinearImage() : renderer_->usingLinearImage();
@@ -684,6 +689,12 @@ void App::applyDetail() {
         invalidateBar();
     };
     if (completed->second.pixels.bgra.empty()) return retry();
+    if (request.retainJpegScans && !completed->second.diskHit && prefs_.cache != CacheMode::Disabled) {
+        // A newer viewport can reuse the finished coefficient pass even
+        // when the original crop itself must be discarded below.
+        image_.jpegScans = std::move(completed->second.jpegScans);
+        image_.jpegScansUnavailable = !image_.jpegScans;
+    }
     if (completed->second.pngRows && prefs_.cache == CacheMode::Memory)
         image_.pngViewportRows = std::move(completed->second.pngRows);
     const bool cacheStill = ippStill && prefs_.cache != CacheMode::Disabled && (activeArchive_ || image_.ippStillRevision);

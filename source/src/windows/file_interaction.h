@@ -24,7 +24,10 @@ struct FileRevision {
 };
 
 std::optional<FileRevision> fileRevision(HANDLE file);
-std::optional<FileRevision> fileRevision(const std::filesystem::path& path);
+std::optional<FileRevision> fileRevision(const std::filesystem::path& path, DWORD access);
+inline std::optional<FileRevision> fileRevision(const std::filesystem::path& path) {
+    return fileRevision(path, FILE_READ_ATTRIBUTES);
+}
 std::optional<FileRevision> folderIdentity(const std::filesystem::path& path);
 bool allowBackgroundRead(const std::filesystem::path& path);
 bool imageNameLess(const std::filesystem::path& a, const std::filesystem::path& b);

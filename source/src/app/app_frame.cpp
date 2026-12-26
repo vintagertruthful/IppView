@@ -185,7 +185,8 @@ void App::updateThumbnailStrip() {
     const auto* current = hasImage() && ready && page_ == 0 && previewCache_.displayedRequest.autoExif == prefs_.autoExif &&
         previewCache_.displayedRequest.embeddedIcc == prefs_.embeddedIcc
         ? &navigator_->thumbnail() : nullptr;
-    thumbnailStrip_->update(index_, prefs_.autoExif, prefs_.embeddedIcc, ready, current);
+    thumbnailStrip_->update(index_, prefs_.autoExif, prefs_.embeddedIcc, ready, current,
+                            {image_.fileBytes, image_.modified});
 }
 
 void App::layout(bool resizeWindow) {

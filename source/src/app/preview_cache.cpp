@@ -56,7 +56,13 @@ void PreviewCache::remember(DecodeRequest request, DecodedPreview preview,
     forget(request);
     if (!availableSlots_) return;
     auto entry = std::make_shared<Entry>(std::move(request), std::move(preview), std::move(texture));
-    if (entries_.size() == availableSlots_) entries_.erase(entries_.begin());
+    if (entries_.size() == availableSlots_) {
+        // The incoming preview already has a strong reference until
+        // finishValidation(). Reuse its slot when parking the outgoing
+        // image, otherwise stepping back evicts both previous neighbours.
+        const auto held = std::ranges::find(entries_, validating_);
+        entries_.erase(held == entries_.end() ? entries_.begin() : held);
+    }
     if (preload) entries_.insert(entries_.begin(), std::move(entry));
     else entries_.push_back(std::move(entry));
 }

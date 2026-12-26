@@ -685,6 +685,7 @@ void App::requestGainMap() {
     if (loading_ || !hasImage() || !image_.gainMapPending) return;
     auto request = currentRequest();
     request.retainIppStillSource = false;
+    request.retainJpegScans = false;
     request.deferGainMap = false;
     try {
         if (!quickImages_) quickImages_ = std::make_unique<ImageWorker>(window, quickImageReady, decodePreview);
@@ -713,6 +714,7 @@ void App::applyGainMap(CompletedPreview& completed) {
     image_.heifGainMap = std::move(result.image.heifGainMap);
     image_.gainMapPending = false;
     image_.toneMapped = true;
+    image_.jpegScans.reset();
     previewCache_.displayedRequest = {};
     if (result.diskKey && prefs_.cache == CacheMode::Disk && request.diskOptions == configuredDiskCache())
         submitDiskWrite({request.diskOptions, std::move(result.diskKey), result.pixels,
@@ -958,6 +960,7 @@ void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
         metadata->nativeRows.reset();
         metadata->pngRows.reset();
         metadata->pngViewportRows.reset();
+        metadata->jpegScans.reset();
         metadata->ippStillSource.reset();
         pendingDiskPreview_ = DiskCacheWrite{request.diskOptions, std::move(result.diskKey), visionPreview_, std::move(metadata)};
     }

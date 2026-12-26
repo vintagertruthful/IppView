@@ -1,7 +1,7 @@
 #pragma once
 
 #include "file_interaction.h"
-#include "image.h"
+#include "image_actions.h"
 #include "worker.h"
 
 #include <array>
@@ -25,7 +25,9 @@ public:
     void refreshLanguage();
     void reset();
     void invalidate(size_t index);
-    void update(size_t selected, bool autoExif, bool embeddedIcc, bool ready, const PixelBuffer* current);
+    void update(size_t selected, bool autoExif, bool embeddedIcc, bool ready, const PixelBuffer* current,
+                PictureRevision displayed);
+    void confirmDisplayed(size_t index, PictureRevision displayed, FileRevision revision);
     void checkFileRevisions();
     void pauseFileRefresh(bool pause);
     void hover();
@@ -41,6 +43,7 @@ private:
         unsigned width{}, height{};
         HBITMAP bitmap{};
         std::optional<FileRevision> revision, candidate;
+        std::optional<PictureRevision> displayed;
         ~Entry();
     };
     struct Request {
@@ -54,10 +57,12 @@ private:
     struct Result {
         PixelBuffer pixels;
         std::optional<FileRevision> revision;
+        bool matchesDisplayed{};
     };
     struct RefreshItem {
         Request request;
         std::optional<FileRevision> revision, candidate;
+        std::optional<PictureRevision> displayed;
     };
     struct RefreshBatch {
         std::vector<RefreshItem> items;
@@ -91,7 +96,7 @@ private:
     float dpi_{1};
     bool visible_{}, ready_{}, autoExif_{true}, pinned_{true}, highContrast_{}, revealed_{};
     bool embeddedIcc_{true};
-    bool refreshPending_{}, resizePaused_{};
+    bool refreshPending_{}, resizePaused_{}, scrolling_{};
     BYTE opacity_{}, fadeFrom_{};
     ULONGLONG fadeAt_{}, nextRefresh_{};
     ThumbnailColors colors_{};

@@ -11,6 +11,15 @@
 | [src/vision](src/vision/) | 二维码、OCR、识别界面与组件接口 |
 | [src/windows](src/windows/) | Windows 兼容、文件交互、关联和实况图 |
 | [src/resources](src/resources/) | 应用图标、对话框和 Windows 版本资源 |
-| [components](components/) | 归档助手、可选 OCR 和 SVG 桥接源码 |
+| [components](components/) | 归档助手、可选 OCR、SVG 桥接和 [PSD 图层组件](components/psd-layers/) |
+| [tests](tests/) | 预览缓存、渐进式 JPEG 和 PSD/PSB 图层回归测试 |
 
 当前发行变体使用 MSVC、Windows SDK 和对应架构的编解码库。 [构建说明](../build-kit/README.md) · [依赖布局](../dependencies/README.md) · [安装器工程](../installer/)
+
+在配置好编解码 SDK 的构建目录中，可用下列命令开启测试。需要 Python 3 生成小型 PSD 和 PSB 样本，所有测试数据都在本地创建。正常构建不需要启用此选项。
+
+```bat
+cmake -S source -B build -DIPPVIEW_BUILD_TESTS=ON
+cmake --build build --config Release --target test-preview-cache test-progressive-jpeg test-photoshop-layers
+ctest --test-dir build -C Release --output-on-failure
+```

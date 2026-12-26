@@ -1,0 +1,5 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+1 RT_MANIFEST "app.manifest"
+101 ICON "ippview-fluent.ico"

@@ -22,7 +22,9 @@ float halfToFloat(std::uint16_t value);
 void storeLinear(LinearPixels& pixels, size_t index, std::array<float, 3> rgb, float alpha);
 std::pair<unsigned, unsigned> linearPreviewSize(unsigned w, unsigned h, unsigned maxWidth, unsigned maxHeight);
 std::array<unsigned, 2> orientedSourcePixel(unsigned x, unsigned y, unsigned width, unsigned height, unsigned orientation);
-unsigned sampleCenter(unsigned index, unsigned source, unsigned dest);
+inline unsigned sampleCenter(unsigned index, unsigned source, unsigned dest) {
+    return static_cast<unsigned>((static_cast<std::uint64_t>(index) * source + source / 2) / dest);
+}
 std::shared_ptr<const LinearPixels> orientLinear(std::shared_ptr<const LinearPixels> pixels, unsigned orientation);
 
 // Region requests already have a bounded output grid. Keep the linear plane

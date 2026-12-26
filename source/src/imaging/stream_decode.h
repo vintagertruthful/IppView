@@ -24,6 +24,8 @@ struct IppViewPngTiming {
     int64_t scanline_ticks, filter_ticks, color_ticks, linear_ticks, cache_ticks;
 };
 
+struct JpegRead;
+
 struct IppViewStreamImage {
     unsigned width;
     unsigned height;
@@ -46,8 +48,11 @@ struct IppViewStreamImage {
     int jpeg_quick_only;
     int jpeg_direct_preview;
     int jpeg_mapped_color;
-    int jpeg_thumbnail;
+    int thumbnail;
     int jpeg_progressive;
+    // Optional transfer of the completed native coefficient pass to the
+    // display worker. The caller keeps its scratch file alive with it.
+    struct JpegRead** retain_jpeg_scans;
     unsigned jpeg_full_limit;
     // The caller owns both the decode lock and the delete-on-close scratch file.
     int (*lock_large)(void*);
@@ -82,6 +87,9 @@ struct IppViewJpegSource {
 };
 
 int ippview_read_jpeg_stream(const struct IppViewJpegSource*, struct IppViewStreamImage*);
+void ippview_free_jpeg_scans(struct JpegRead* reader);
+int ippview_read_jpeg_scans(struct JpegRead* reader, struct IppViewStreamImage* image,
+                           const struct IppViewStreamRegion* region);
 int ippview_read_jpeg(FILE* file, struct IppViewStreamImage* image, const struct IppViewStreamRegion* region);
 int ippview_read_jpeg_memory(const uint8_t* bytes, size_t size, struct IppViewStreamImage* image,
                              const struct IppViewStreamRegion* region);

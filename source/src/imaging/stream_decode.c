@@ -421,6 +421,9 @@ static void close_row_worker(struct RowFilterWork* work) {
 
 static void start_row_worker(struct RowFilterWork* work, struct RowFilter* filter,
                              struct IppViewStreamImage* image, unsigned width, unsigned height, int png) {
+    // Strip workers already run in the background. Don't fan out a second
+    // normal-priority filter thread for a single tile.
+    if (image->thumbnail) return;
     const unsigned min_threads = png ? 4 : 2;
     const unsigned min_bytes = (png ? 48u : 16u) * 1024u * 1024u;
     if (!filter->horizontal || (uint64_t)width * height * 4 < min_bytes ||
@@ -537,6 +540,8 @@ struct JpegRead {
     struct RowFilter filter;
     struct RowFilterWork rows;
     struct JpegStore store;
+    JSAMPARRAY scanline;
+    int retainable;
 };
 
 static void jpeg_cmyk_row(uint8_t* rgba, unsigned width, int inverted, int bgra) {
@@ -802,10 +807,16 @@ static int budget_jpeg_scans(j_decompress_ptr decoder, const struct IppViewStrea
         bytes += rows * sizeof(JBLOCKROW);
     }
     bytes += coefficients;
-    if (bytes + full_output > regular_limit) {
-        struct JpegStore* store = &((struct JpegRead*)decoder->client_data)->store;
-        store->thumbnail_dc = image->jpeg_thumbnail && decoder->progressive_mode &&
-            decoder->comps_in_scan == decoder->num_components && !decoder->Ss && !decoder->Se && !decoder->Ah;
+    struct JpegStore* store = &((struct JpegRead*)decoder->client_data)->store;
+    // At strip sizes the first interleaved DC scan already supplies at
+    // least one sample per output pixel. This also applies below 48 MiB.
+    const int small_tile = image->limit_width <= decoder->image_width / DCTSIZE &&
+                           image->limit_height <= decoder->image_height / DCTSIZE;
+    store->thumbnail_dc = image->thumbnail && decoder->progressive_mode &&
+        ((small_tile && decoder->Al <= 2) || bytes + full_output > regular_limit) &&
+        decoder->comps_in_scan == decoder->num_components &&
+        !decoder->Ss && !decoder->Se && !decoder->Ah;
+    if (bytes + full_output > regular_limit || store->thumbnail_dc) {
         MEMORYSTATUSEX memory = {0};
         memory.dwLength = sizeof(memory);
         if ((!store->thumbnail_dc && (!image->lock_large || !image->lock_large(image->context))) ||
@@ -838,6 +849,24 @@ static int budget_jpeg_scans(j_decompress_ptr decoder, const struct IppViewStrea
         }
     }
     decoder->mem->max_memory_to_use = (long)(bytes > regular_limit ? bytes : regular_limit);
+    if (image->retain_jpeg_scans && !store->thumbnail_dc) {
+        // Keep just this image's working set. Never create a scratch file
+        // for caching, or keep one larger than the interactive budget.
+        MEMORYSTATUSEX memory = {0};
+        memory.dwLength = sizeof(memory);
+        const uint64_t dc_bytes = coefficients / DCTSIZE2;
+        uint64_t markers = 0;
+        for (jpeg_saved_marker_ptr marker = decoder->marker_list; marker; marker = marker->next)
+            markers += sizeof(*marker) + (uint64_t)marker->data_length + 64;
+        // A 24 MP 4:4:4 image already needs about 140 MiB of coefficients.
+        // Use the existing large-decode ceiling with stricter headroom for
+        // retention. Don't pin oversized marker payloads with the image.
+        const uint64_t resident = bytes + (dc_bytes < store->dc_left ? dc_bytes : store->dc_left) + markers;
+        ((struct JpegRead*)decoder->client_data)->retainable =
+            markers <= (4u << 20) && resident <= large_limit && store->size <= (2ull << 30) &&
+            GlobalMemoryStatusEx(&memory) && memory.dwMemoryLoad < 85 &&
+            resident <= memory.ullAvailPhys / 16 && resident <= memory.ullAvailPageFile / 16;
+    }
     return 1;
 }
 
@@ -850,6 +879,51 @@ static int jpeg_display_row(j_decompress_ptr decoder, JSAMPARRAY row) {
     for (size_t i = 0; i < (size_t)decoder->output_width * 4; ++i)
         row[0][i] = (uint8_t)(((unsigned)wide[0][i] * 255 + 2047) / 4095);
     return 1;
+}
+
+void ippview_free_jpeg_scans(struct JpegRead* reader) {
+    if (!reader) return;
+    for (unsigned i = 0; i < reader->store.planes; ++i) free(reader->store.bands[i].dc);
+    jpeg_destroy_decompress(&reader->decoder);
+    release_row_filter(&reader->filter);
+    free(reader);
+}
+
+// Buffered-image mode permits another output pass after jpeg_finish_output,
+// even if the previous crop ended early. jpeg_crop_scanline changes the
+// decoder's geometry, so keep a single full-width row and slice it instead.
+static int output_jpeg_region(struct JpegRead* reader, struct IppViewStreamImage* image,
+                              const struct IppViewStreamRegion* region) {
+    j_decompress_ptr decoder = &reader->decoder;
+    if (!reader->scanline)
+        reader->scanline = decoder->mem->alloc_sarray((j_common_ptr)decoder, JPOOL_IMAGE, decoder->output_width * 4, 1);
+    if (!init_row_filter(&reader->filter, image, region->width, region->height) ||
+        !jpeg_start_output(decoder, decoder->input_scan_number)) return 0;
+    // All scans have reached EOI; skipping complete MCU rows needs no input.
+    if (jpeg_skip_scanlines(decoder, region->y) != region->y) return 0;
+    for (unsigned y = 0; y < region->height; ++y) {
+        if (image->cancelled(image->context)) break;
+        if (!jpeg_read_scanlines(decoder, reader->scanline, 1)) return 0;
+        filter_row(&reader->filter, image, reader->scanline[0] + (size_t)region->x * 4,
+                   region->width, region->height, 4);
+    }
+    if (!jpeg_finish_output(decoder) || reader->error.num_warnings) return 0;
+    reader->retainable = 1;
+    const int ok = reader->filter.y == image->height;
+    release_row_filter(&reader->filter);
+    reader->filter = (struct RowFilter){0};
+    return ok;
+}
+
+int ippview_read_jpeg_scans(struct JpegRead* reader, struct IppViewStreamImage* image,
+                           const struct IppViewStreamRegion* region) {
+    if (!reader->retainable || !region ||
+        !region_buffer(image, region, reader->decoder.image_width, reader->decoder.image_height)) return 0;
+    // A codec error leaves the pass unusable. Cancellation between rows
+    // still closes it normally, allowing the next generation to start.
+    reader->retainable = 0;
+    if (setjmp(reader->recover)) return 0;
+    return output_jpeg_region(reader, image, region);
 }
 
 static int read_jpeg(FILE* file, const uint8_t* bytes, unsigned long byteCount,
@@ -873,6 +947,10 @@ static int read_jpeg(FILE* file, const uint8_t* bytes, unsigned long byteCount,
     else jpeg_file_src(decoder, file);
     if (image->jpeg_start_cmyk) jpeg_save_markers(decoder, JPEG_APP0 + 2, 0xffff);
     jpeg_read_header(decoder, TRUE);
+    // Only the header's APP2 markers are used for color management. Later
+    // markers must not grow a buffered decoder beyond its retention budget.
+    if (image->jpeg_start_cmyk && image->retain_jpeg_scans)
+        jpeg_save_markers(decoder, JPEG_APP0 + 2, 0);
     image->jpeg_progressive = decoder->progressive_mode;
     if (image->jpeg_full_limit && !image->jpeg_progressive) goto cleanup;
     const int cmyk = decoder->jpeg_color_space == JCS_CMYK || decoder->jpeg_color_space == JCS_YCCK;
@@ -904,7 +982,8 @@ static int read_jpeg(FILE* file, const uint8_t* bytes, unsigned long byteCount,
     }
     const int direct_preview = !cmyk && !region && !multiscans && image->jpeg_quarter_preview;
     const int direct_region = region && image->limit_width == region->width && image->limit_height == region->height;
-    decoder->out_color_space = cmyk ? JCS_CMYK : (direct_preview || direct_region) ? JCS_EXT_BGRA : JCS_EXT_RGBA;
+    const int reusable = reader->retainable && decoder->progressive_mode && !wide && !cmyk && !full && !input;
+    decoder->out_color_space = cmyk ? JCS_CMYK : (direct_preview || (direct_region && !reusable)) ? JCS_EXT_BGRA : JCS_EXT_RGBA;
     decoder->scale_num = 1;
     decoder->scale_denom = 1;
     int fit_from_source = 0;
@@ -936,6 +1015,14 @@ static int read_jpeg(FILE* file, const uint8_t* bytes, unsigned long byteCount,
         direct_fit = !cmyk && !multiscans && image->width == decoder->output_width && image->height == decoder->output_height;
     }
     if (direct_fit) decoder->out_color_space = JCS_EXT_BGRA;
+    // Buffered output keeps its original IDCT scale. For a foreground
+    // half-size fit, filter full-resolution rows into the same preview
+    // buffer so the first zoom can use the scans too. Keep reduced IDCT
+    // for larger or scratch-backed images to protect first presentation.
+    if (reusable && decoder->scale_denom == 2 && !reader->store.size &&
+        (uint64_t)decoder->image_width * decoder->image_height <= 32u * 1024 * 1024)
+        decoder->scale_denom = 1;
+    const int retain = reusable && decoder->scale_denom == 1;
     if (!jpeg_start_decompress(decoder)) goto cleanup;
     if (reader->store.thumbnail_dc) {
         if (!jpeg_start_output(decoder, 1)) goto cleanup;
@@ -944,6 +1031,10 @@ static int read_jpeg(FILE* file, const uint8_t* bytes, unsigned long byteCount,
         while (!jpeg_input_complete(decoder)) {
             if (image->cancelled(image->context) || jpeg_consume_input(decoder) == JPEG_SUSPENDED ||
                 decoder->input_scan_number > 256 || reader->error.num_warnings) goto cleanup;
+        }
+        if (retain && region) {
+            ok = output_jpeg_region(reader, image, region);
+            goto cleanup;
         }
         if (!jpeg_start_output(decoder, decoder->input_scan_number)) goto cleanup;
     }
@@ -997,7 +1088,7 @@ static int read_jpeg(FILE* file, const uint8_t* bytes, unsigned long byteCount,
         ok = !reader->error.num_warnings;
         goto cleanup;
     }
-    if (!region && !cmyk && !multiscans)
+    if (!region && !cmyk && (!multiscans || retain))
         start_row_worker(&reader->rows, &reader->filter, image, width, height, 0);
     if (reader->rows.thread) {
         if (!read_jpeg_bands(reader, image, height, setup_start)) goto cleanup;
@@ -1023,7 +1114,7 @@ static int read_jpeg(FILE* file, const uint8_t* bytes, unsigned long byteCount,
     }
     ok = reader->filter.y == image->height &&
          (region || reader->store.thumbnail_dc ||
-          ((!multiscans || jpeg_finish_output(decoder)) && jpeg_finish_decompress(decoder))) &&
+          ((!multiscans || jpeg_finish_output(decoder)) && (retain || jpeg_finish_decompress(decoder)))) &&
          !reader->error.num_warnings;
 cleanup:
     if (ok) {
@@ -1035,10 +1126,15 @@ cleanup:
         }
     }
     close_row_worker(&reader->rows);
-    for (unsigned i = 0; i < reader->store.planes; ++i) free(reader->store.bands[i].dc);
-    jpeg_destroy_decompress(decoder);
-    release_row_filter(&reader->filter);
-    free(reader);
+    if (ok && retain) {
+        // No input is needed after EOI. Drop pointers into the preview's
+        // temporary FILE / memory source before handing off to the worker.
+        decoder->src = NULL;
+        reader->rows = (struct RowFilterWork){0};
+        release_row_filter(&reader->filter);
+        reader->filter = (struct RowFilter){0};
+        *image->retain_jpeg_scans = reader;
+    } else ippview_free_jpeg_scans(reader);
     return ok;
 }
 
@@ -1282,7 +1378,7 @@ static int read_png(FILE* file, struct PngMemory* memory, struct IppViewStreamIm
     const size_t stride = (size_t)width * 4;
     struct IppViewPngTiming* timing = image->png_timing;
     struct RowFilterWork* work = &reader->filter_work;
-    if (parallel_inflate && !region && !image->collect_rows_only && bits == 8 &&
+    if (parallel_inflate && !image->thumbnail && !region && !image->collect_rows_only && bits == 8 &&
         color == PNG_COLOR_TYPE_RGBA && image->png_color_mode == IPPVIEW_PNG_COLOR_NONE)
         reader->scanlines = ippview_start_png_scanlines(file, width, height, image->cancelled, image->context);
     if (!region && !image->collect_rows_only) start_row_worker(work, &reader->filter, image, width, height, 1);
