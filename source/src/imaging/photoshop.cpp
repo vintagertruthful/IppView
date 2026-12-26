@@ -264,15 +264,15 @@ bool readPhotoshop(const DecodeRequest& request, const std::atomic<std::uint64_t
         pixels = {};
         // First open also precedes chapter detection. A layered PSB without a
         // composite must be able to reach the reader without a full-size canvas.
-        const bool large = !full && request.maxWidth && request.maxHeight &&
-                           std::uint64_t{doc.width} * doc.height > compatiblePixelLimit;
+        const bool sample = !full && request.maxWidth && request.maxHeight &&
+                            (request.thumbnail || std::uint64_t{doc.width} * doc.height > compatiblePixelLimit);
         DecodeRequest preview;
-        if (large) {
+        if (sample) {
             const auto size = previewSize(doc.width, doc.height, request.maxWidth, request.maxHeight);
             preview.maxWidth = size.first;
             preview.maxHeight = size.second;
         }
-        if (cancelled() || !photoshopLayers(doc, canvas, pixels, cancelled, large ? &preview : nullptr))
+        if (cancelled() || !photoshopLayers(doc, canvas, pixels, cancelled, sample ? &preview : nullptr))
             return thumbnail();
     }
     const bool scaled = pixels.w != doc.width || pixels.h != doc.height;

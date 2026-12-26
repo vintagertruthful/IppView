@@ -20,6 +20,7 @@ constexpr wchar_t className[] = L"IppView.ThumbnailStrip";
 constexpr UINT thumbnailReady = WM_APP + 1;
 constexpr UINT thumbnailRefreshReady = WM_APP + 2;
 constexpr UINT_PTR fadeTimer = 1;
+constexpr UINT_PTR scrollTimer = 2;
 constexpr ULONGLONG refreshInterval = 650;
 constexpr size_t cacheLimit = 64;
 
@@ -91,6 +92,10 @@ int ThumbnailStrip::tileLeft(size_t index, double scroll) const {
 void ThumbnailStrip::scrollTo(double position) {
     const auto clamped = std::clamp(position, 0.0, scrollLimit(viewport_));
     if (std::exchange(scroll_, clamped) == clamped) return;
+    // Repaint cached tiles immediately, but don't start decoding every range
+    // crossed by a wheel burst or a scrollbar drag.
+    scrolling_ = SetTimer(window_, scrollTimer, 65, nullptr) != 0;
+    cancelRefresh();
     arrange();
 }
 
@@ -114,7 +119,8 @@ void ThumbnailStrip::layout(const RECT& box, float dpi, bool visible, bool pinne
         if (std::exchange(visible_, false)) {
             cancel();
             cancelRefresh();
-            entries_.clear();
+            // Hiding the strip does not change its collection. reset(), DPI
+            // and decode option changes still invalidate the bounded cache.
             if (GetCapture() == window_) ReleaseCapture();
             KillTimer(window_, fadeTimer);
             revealed_ = false;
@@ -132,6 +138,7 @@ void ThumbnailStrip::layout(const RECT& box, float dpi, bool visible, bool pinne
         entries_.clear();
     }
     const bool opening = !std::exchange(visible_, true);
+    if (opening) ready_ = false; // update() supplies the current thumbnail before scheduling work.
     SetWindowPos(window_, HWND_TOP, box.left, box.top, box.right - box.left, box.bottom - box.top,
                  SWP_NOACTIVATE);
     if (opening || pinned != pinned_) {
@@ -217,7 +224,8 @@ void ThumbnailStrip::invalidate(size_t index) {
     entries_.remove_if([index](const Entry& entry) { return entry.index == index; });
 }
 
-void ThumbnailStrip::update(size_t selected, bool autoExif, bool embeddedIcc, bool ready, const PixelBuffer* current) {
+void ThumbnailStrip::update(size_t selected, bool autoExif, bool embeddedIcc, bool ready, const PixelBuffer* current,
+                            PictureRevision displayed) {
     if (autoExif_ != autoExif || embeddedIcc_ != embeddedIcc) {
         autoExif_ = autoExif;
         embeddedIcc_ = embeddedIcc;
@@ -233,9 +241,20 @@ void ThumbnailStrip::update(size_t selected, bool autoExif, bool embeddedIcc, bo
     }
     if (current && !current->bgra.empty() && selected_ < count_()) {
         const auto* cached = find(selected_);
-        if (!cached || !cached->bitmap) remember(selected_, *current);
+        // Navigator pixels already belong to this file version. Let the
+        // revision worker establish the full file identity without a decode.
+        if ((!cached || !cached->bitmap) && remember(selected_, *current))
+            find(selected_)->displayed = displayed;
     }
     arrange(changed);
+}
+
+void ThumbnailStrip::confirmDisplayed(size_t index, PictureRevision displayed, FileRevision revision) {
+    if (auto* entry = find(index); entry && entry->displayed == displayed) {
+        entry->revision = revision;
+        entry->displayed.reset();
+        entry->candidate.reset();
+    }
 }
 
 void ThumbnailStrip::arrange(bool revealSelected) {
@@ -295,6 +314,7 @@ bool ThumbnailStrip::wheelAt(POINT screen, int delta) {
 }
 
 void ThumbnailStrip::cancel() {
+    if (std::exchange(scrolling_, false)) KillTimer(window_, scrollTimer);
     for (auto& slot : slots_) slot.cancel();
 }
 
@@ -350,6 +370,7 @@ bool ThumbnailStrip::remember(size_t index, const PixelBuffer& pixels, std::opti
     entry->height = pixels.height;
     entry->revision = revision;
     entry->candidate.reset();
+    entry->displayed.reset();
     return true;
 }
 
@@ -380,12 +401,14 @@ ThumbnailStrip::Result ThumbnailStrip::loadThumbnail(const Request& request, con
     const auto revision = fileRevision(image.path);
     if (expected && revision != expected) return {};
     auto pixels = decode(image, latest).image.preview;
-    if (fileRevision(image.path) != revision) return {};
+    // Attribute reads can succeed while an editor temporarily denies data
+    // reads. Only cache a decode failure for a readable, stable file.
+    if (fileRevision(image.path, pixels.bgra.empty() ? GENERIC_READ : FILE_READ_ATTRIBUTES) != revision) return {};
     return {std::move(pixels), revision};
 }
 
 void ThumbnailStrip::requestNext() {
-    if (!opacity_ || !ready_ || resizePaused_ || viewport_ <= 0) return;
+    if (!opacity_ || !ready_ || resizePaused_ || scrolling_ || viewport_ <= 0) return;
     const auto [first, end] = visibleRange(viewport_, scroll_);
     const auto scheduled = [&](size_t index) {
         return find(index) || std::ranges::any_of(slots_, [index](const Slot& s) { return s.pending == index; });
@@ -440,7 +463,7 @@ void ThumbnailStrip::consume() {
 
 void ThumbnailStrip::checkFileRevisions() {
     const auto now = GetTickCount64();
-    if (!opacity_ || !ready_ || resizePaused_ || refreshPending_ || now < nextRefresh_) return;
+    if (!opacity_ || !ready_ || resizePaused_ || scrolling_ || refreshPending_ || now < nextRefresh_) return;
     nextRefresh_ = now + refreshInterval;
     RefreshBatch batch;
     const auto [first, end] = visibleRange(viewport_, scroll_);
@@ -448,7 +471,7 @@ void ThumbnailStrip::checkFileRevisions() {
         if (entry.index < first || entry.index >= end || entry.index == selected_) continue;
         auto request = thumbnailRequest(entry.index);
         if (!request.image.archive && !request.image.path.empty())
-            batch.items.push_back({std::move(request), entry.revision, entry.candidate});
+            batch.items.push_back({std::move(request), entry.revision, entry.candidate, entry.displayed});
     }
     if (batch.items.empty()) return;
     if (!refreshWorker_) {
@@ -463,12 +486,14 @@ void ThumbnailStrip::checkFileRevisions() {
                         auto result = Result{};
                         const auto& path = item.request.image.path;
                         if (allowBackgroundRead(path)) result.revision = fileRevision(path);
+                        if (item.displayed && result.revision && result.revision->bytes == item.displayed->bytes &&
+                            result.revision->modified == static_cast<std::uint64_t>(item.displayed->modified.time_since_epoch().count()))
+                            result.matchesDisplayed = true;
                         // Keep the old tile while an editor replaces or writes the file.
-                        if (result.revision && result.revision != item.revision && result.revision == item.candidate) {
+                        else if (result.revision && result.revision != item.revision && result.revision == item.candidate) {
                             auto request = item.request;
                             request.generation = batch.generation;
                             result = loadThumbnail(request, latest, result.revision);
-                            if (result.pixels.bgra.empty()) result.revision.reset();
                         }
                         results.push_back(std::move(result));
                     }
@@ -495,10 +520,18 @@ void ThumbnailStrip::consumeRefresh() {
         const auto index = item.request.index;
         if (index < first || index >= end || index == selected_) continue;
         auto* entry = find(index);
-        if (!entry || entry->revision != item.revision || entry->candidate != item.candidate) continue;
+        if (!entry || entry->revision != item.revision || entry->candidate != item.candidate ||
+            entry->displayed != item.displayed) continue;
         const auto& result = results[i];
         if (result.pixels.bgra.empty()) {
-            entry->candidate = result.revision == entry->revision ? std::nullopt : result.revision;
+            // A stable but unreadable replacement must not be decoded again
+            // on every poll. Keep the old tile until the file changes again.
+            if (result.matchesDisplayed || (result.revision && result.revision == item.candidate)) {
+                entry->revision = result.revision;
+                entry->displayed.reset();
+                entry->candidate.reset();
+                if (!result.matchesDisplayed) sourceChanged_(item.request.image.path);
+            } else entry->candidate = result.revision == entry->revision ? std::nullopt : result.revision;
         } else if (remember(index, result.pixels, result.revision)) {
             sourceChanged_(item.request.image.path);
             updated = true;
@@ -596,7 +629,14 @@ LRESULT CALLBACK ThumbnailStrip::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARA
         break;
     }
     case WM_ERASEBKGND: return 1;
-    case WM_TIMER: if (wp == fadeTimer) self->tick(); return 0;
+    case WM_TIMER:
+        if (wp == fadeTimer) self->tick();
+        if (wp == scrollTimer) {
+            KillTimer(hwnd, scrollTimer);
+            self->scrolling_ = false;
+            self->requestNext();
+        }
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const HDC dc = BeginPaint(hwnd, &paint);

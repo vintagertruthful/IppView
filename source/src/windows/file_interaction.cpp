@@ -110,8 +110,8 @@ std::optional<FileRevision> fileRevision(HANDLE file) {
         basic.ChangeTime.QuadPart};
 }
 
-std::optional<FileRevision> fileRevision(const fs::path& path) {
-    const auto file = takeHandle(CreateFileW(win32Path(path).c_str(), FILE_READ_ATTRIBUTES,
+std::optional<FileRevision> fileRevision(const fs::path& path, DWORD access) {
+    const auto file = takeHandle(CreateFileW(win32Path(path).c_str(), access,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
     return file ? fileRevision(file.get()) : std::nullopt;
 }

@@ -421,6 +421,9 @@ static void close_row_worker(struct RowFilterWork* work) {
 
 static void start_row_worker(struct RowFilterWork* work, struct RowFilter* filter,
                              struct IppViewStreamImage* image, unsigned width, unsigned height, int png) {
+    // Strip workers already run in the background. Don't fan out a second
+    // normal-priority filter thread for a single tile.
+    if (image->thumbnail) return;
     const unsigned min_threads = png ? 4 : 2;
     const unsigned min_bytes = (png ? 48u : 16u) * 1024u * 1024u;
     if (!filter->horizontal || (uint64_t)width * height * 4 < min_bytes ||
@@ -802,10 +805,16 @@ static int budget_jpeg_scans(j_decompress_ptr decoder, const struct IppViewStrea
         bytes += rows * sizeof(JBLOCKROW);
     }
     bytes += coefficients;
-    if (bytes + full_output > regular_limit) {
-        struct JpegStore* store = &((struct JpegRead*)decoder->client_data)->store;
-        store->thumbnail_dc = image->jpeg_thumbnail && decoder->progressive_mode &&
-            decoder->comps_in_scan == decoder->num_components && !decoder->Ss && !decoder->Se && !decoder->Ah;
+    struct JpegStore* store = &((struct JpegRead*)decoder->client_data)->store;
+    // At strip sizes the first interleaved DC scan already supplies at
+    // least one sample per output pixel. This also applies below 48 MiB.
+    const int small_tile = image->limit_width <= decoder->image_width / DCTSIZE &&
+                           image->limit_height <= decoder->image_height / DCTSIZE;
+    store->thumbnail_dc = image->thumbnail && decoder->progressive_mode &&
+        ((small_tile && decoder->Al <= 2) || bytes + full_output > regular_limit) &&
+        decoder->comps_in_scan == decoder->num_components &&
+        !decoder->Ss && !decoder->Se && !decoder->Ah;
+    if (bytes + full_output > regular_limit || store->thumbnail_dc) {
         MEMORYSTATUSEX memory = {0};
         memory.dwLength = sizeof(memory);
         if ((!store->thumbnail_dc && (!image->lock_large || !image->lock_large(image->context))) ||
@@ -1282,7 +1291,7 @@ static int read_png(FILE* file, struct PngMemory* memory, struct IppViewStreamIm
     const size_t stride = (size_t)width * 4;
     struct IppViewPngTiming* timing = image->png_timing;
     struct RowFilterWork* work = &reader->filter_work;
-    if (parallel_inflate && !region && !image->collect_rows_only && bits == 8 &&
+    if (parallel_inflate && !image->thumbnail && !region && !image->collect_rows_only && bits == 8 &&
         color == PNG_COLOR_TYPE_RGBA && image->png_color_mode == IPPVIEW_PNG_COLOR_NONE)
         reader->scanlines = ippview_start_png_scanlines(file, width, height, image->cancelled, image->context);
     if (!region && !image->collect_rows_only) start_row_worker(work, &reader->filter, image, width, height, 1);

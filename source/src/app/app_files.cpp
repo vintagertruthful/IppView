@@ -719,7 +719,10 @@ void App::applySourceRevision() {
     const bool matchesDisplayed = revision && revision->picture == displayed &&
         (!image_.ippStillRevision || revision->file == *image_.ippStillRevision);
     if (!revision || (matchesDisplayed && (!sourceRevision_ || *sourceRevision_ == *revision))) {
-        if (revision) sourceRevision_ = revision;
+        if (revision) {
+            sourceRevision_ = revision;
+            if (thumbnailStrip_) thumbnailStrip_->confirmDisplayed(index_, displayed, revision->file);
+        }
         pendingSourceRevision_.reset();
         return;
     }

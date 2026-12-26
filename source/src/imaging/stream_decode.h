@@ -46,7 +46,7 @@ struct IppViewStreamImage {
     int jpeg_quick_only;
     int jpeg_direct_preview;
     int jpeg_mapped_color;
-    int jpeg_thumbnail;
+    int thumbnail;
     int jpeg_progressive;
     unsigned jpeg_full_limit;
     // The caller owns both the decode lock and the delete-on-close scratch file.

@@ -822,10 +822,8 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
     // PNG thumbnail must never create a full-image scratch file.
     const bool allowJpeg = decoder == RegionDecoder::Jpeg && work != StreamWork::Bounded;
     const bool allowPng = decoder == RegionDecoder::Png && (region || rowsOnly || work == StreamWork::Display);
-    if (allowJpeg) {
-        stream.jpeg_thumbnail = work == StreamWork::Thumbnail;
-        if (work == StreamWork::FullSize) stream.jpeg_full_limit = static_cast<unsigned>(fullPictureByteLimit);
-    }
+    stream.thumbnail = work == StreamWork::Thumbnail;
+    if (allowJpeg && work == StreamWork::FullSize) stream.jpeg_full_limit = static_cast<unsigned>(fullPictureByteLimit);
     if (allowJpeg || allowPng) {
         stream.lock_large = [](void* context) -> int {
             auto& state = *static_cast<ReadContext*>(context);

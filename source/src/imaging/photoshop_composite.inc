@@ -181,6 +181,12 @@ bool photoshop(PhotoshopDocument& doc, ImageRegion area, const DecodeRequest& re
         const auto size = photoshopTileSize(area, request, depth);
         width = size.first;
         height = size.second;
+    } else if (request.thumbnail && !full && request.maxWidth && request.maxHeight) {
+        // A strip tile without an embedded preview only needs a small
+        // sampling grid, even when the full composite fits in memory.
+        const auto size = previewSize(area.width, area.height, request.maxWidth, request.maxHeight);
+        width = std::min(area.width, size.first * 2);
+        height = std::min(area.height, size.second * 2);
     } else if (static_cast<std::uint64_t>(area.width) * area.height > pixelLimit) {
         if (full || !request.maxWidth || !request.maxHeight) return false;
         const auto size = request.exactPreviewSize ? std::pair{request.maxWidth, request.maxHeight} :
