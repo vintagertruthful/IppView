@@ -10,7 +10,7 @@ enum MainTimer : UINT_PTR {
     smokeTimer = 1, detailTimer, toolbarTimer, animationTimer, preloadTimer, playbackTimer, titleTimer, browseTimer,
     toolbarFadeTimer, slideTimer, boundaryTimer, previewRecoveryTimer, resizeCueTimer, readingScrollTimer,
     readingUiTimer, visionScanTimer, viewMotionTimer, sourceRevisionTimer, startupTransitionTimer, preloadNativeTimer, progressTimer,
-    updateStartupTimer, updatePollTimer, wheelFallbackTimer,
+    updateStartupTimer, updatePollTimer, wheelFallbackTimer, rotateSaveTimer,
 };
 
 [[nodiscard]] constexpr bool affectsWindowLayout(UINT flags) noexcept {

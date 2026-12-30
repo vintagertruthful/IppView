@@ -104,7 +104,7 @@ enum class Field { Language, Theme, SystemDefaults, WindowCorners, WindowLayout,
                    DiagnosticGuide, CopyEnvironment, DefaultWebtoon, CustomReadingWheel, ReadingWheel, ReadingDetection, ReadingScrollbar, ReadingReminder, RememberReading, AutoQr, VisionToolbar, VisionSetup, ReadingTools, LivePhotoPlayback, CornerDetails, CornersBack,
                    GitHubReleases, MenuTool, MenuOther, MenuReset, DefaultReadingWidth,
                    DragSpeed, ReadingDragSpeed, UpdateCheck, AutoUpdate, UpdatePackage, UpdateReminder,
-                   ReleaseNotes, ShowBorderlessBottomBar, CornerOverrideFirst };
+                   ReleaseNotes, ShowBorderlessBottomBar, AutoSaveRotate, CornerOverrideFirst };
 constexpr std::array cornerOverrideLabels{L"跟随全局", L"圆角", L"直角"};
 constexpr std::array cornerTargetLabels{
     L"主窗口", L"设置窗口", L"图片编辑器", L"图片信息", L"颜色选择窗口", L"文件操作窗口", L"导出窗口",
@@ -200,7 +200,7 @@ Section sectionOf(const Row& row) {
     case Field::ReadingDetection: case Field::ReadingScrollbar: case Field::ReadingReminder:
     case Field::RememberReading: case Field::DefaultReadingWidth: return Section::LongImageReading;
     case Field::EmbeddedIcc: case Field::DisplayIcc: case Field::ShowHdrButton: case Field::SrgbFallback: return Section::Color;
-    case Field::Exif: case Field::RawDecode: case Field::Pixels: return Section::Decode;
+    case Field::Exif: case Field::AutoSaveRotate: case Field::RawDecode: case Field::Pixels: return Section::Decode;
     case Field::Formats: return Section::Formats;
     case Field::SoftwareRendering: return Section::Rendering;
     case Field::Cache: case Field::DiskCacheLimit: case Field::DiskCacheFolder: case Field::DiskCacheStatus: return Section::Cache;
@@ -373,7 +373,7 @@ constexpr auto rows = [] {
     constexpr size_t menuStart = baseRows.size() + shortcutActions.size() + 1 + cornerKeys.size();
     constexpr size_t browsingStart = menuStart + additionalMenuRows.size();
     constexpr size_t updateStart = browsingStart + additionalBrowsingRows.size();
-    std::array<Row, updateStart + updateRows.size() + 1> result{};
+    std::array<Row, updateStart + updateRows.size() + 2> result{};
     std::ranges::copy(baseRows, result.begin());
     for (size_t i = 0; i < shortcutActions.size(); ++i)
         result[baseRows.size() + i] = {Page::Shortcuts, Field::Shortcut, shortcutActions[i].label, L"", true, nullptr, i};
@@ -387,8 +387,10 @@ constexpr auto rows = [] {
     std::ranges::copy(additionalMenuRows, result.begin() + menuStart);
     std::ranges::copy(additionalBrowsingRows, result.begin() + browsingStart);
     std::ranges::copy(updateRows, result.begin() + updateStart);
-    result.back() = {Page::Appearance, Field::ShowBorderlessBottomBar, L"显示无边框底部工具栏",
+    result[updateStart + updateRows.size()] = {Page::Appearance, Field::ShowBorderlessBottomBar, L"显示无边框底部工具栏",
         L"鼠标移到图片下沿时显示。关闭后始终隐藏。", true, &Preferences::showBorderlessBottomBar};
+    result.back() = {Page::Image, Field::AutoSaveRotate, L"旋转图片后自动保存",
+        L"旋转本地静图后自动写入原文件（支持 PNG、JPEG、BMP）。", true, &Preferences::autoSaveRotate};
     return result;
 }();
 static_assert(rowBase + rows.size() <= associationSelect);

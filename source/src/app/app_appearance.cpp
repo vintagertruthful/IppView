@@ -353,6 +353,10 @@ bool App::applySettings() {
         refresh();
     }
     const bool exifChanged = previous.autoExif != prefs_.autoExif;
+    if (previous.autoSaveRotate && !prefs_.autoSaveRotate) {
+        cancelPendingRotateSave();
+        retryRotateSaveAfterLoad_ = false;
+    }
     const bool embeddedChanged = previous.embeddedIcc != prefs_.embeddedIcc;
     const bool cacheChanged = previous.cache != prefs_.cache;
     if (cacheChanged) jpegDetail_.reset();

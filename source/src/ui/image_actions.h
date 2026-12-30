@@ -18,7 +18,7 @@ struct ClipboardPicture {
     PixelBuffer pixels;
 };
 ClipboardPicture readClipboardPicture(HWND owner);
-enum class PictureFormat { Png, Jpeg };
+enum class PictureFormat { Png, Jpeg, Bmp };
 enum class CompressionResult { Saved, TooSmall, Failed };
 CompressionResult saveCompressedPicture(const std::filesystem::path& destination, const PixelBuffer& pixels,
                                         std::uint64_t maxBytes, const std::function<bool()>& canPublish);
@@ -31,6 +31,7 @@ std::optional<PictureRevision> pictureRevision(const std::filesystem::path& path
 using PngBands = std::function<PixelBuffer(unsigned top, unsigned count)>;
 bool savePngBands(const std::filesystem::path& destination, unsigned width, unsigned height,
                   const PngBands& read, bool replaceExisting, const std::function<bool()>& canPublish);
+bool copyOriginalPicture(const std::filesystem::path& source, const std::filesystem::path& target);
 bool savePicture(const std::filesystem::path& destination, const PixelBuffer& pixels,
                  PictureFormat format = PictureFormat::Png, std::optional<PictureRevision> expected = {},
                  bool replaceExisting = true, unsigned jpegQuality = 95,

@@ -73,7 +73,55 @@ bool exportSourceCurrent(const FullPictureExport& job) {
     if (job.sourceFileRevision) return fileRevision(job.input.path) == job.sourceFileRevision;
     return job.sourceRevision && pictureRevision(job.input.path) == job.sourceRevision;
 }
+
+std::optional<PictureFormat> rotateSaveFormat(const fs::path& path) {
+    auto extension = path.extension().native();
+    for (auto& ch : extension) ch = static_cast<wchar_t>(std::towlower(ch));
+    if (extension == L".png") return PictureFormat::Png;
+    if (extension == L".jpg" || extension == L".jpeg" || extension == L".jpe" || extension == L".jfif")
+        return PictureFormat::Jpeg;
+    if (extension == L".bmp") return PictureFormat::Bmp;
+    return {};
+}
 } // namespace
+
+RotateSaveResult saveRotatedPicture(const RotateSaveRequest& job, const std::atomic<std::uint64_t>& latest) {
+    struct DoneGuard {
+        std::shared_ptr<WinHandle> event;
+        ~DoneGuard() { if (event && *event) SetEvent(event->get()); }
+    } done{job.doneEvent};
+    const auto cancelled = [&] { return latest.load(std::memory_order_relaxed) != job.generation; };
+    if (cancelled()) return {RotateSaveStatus::WriteFailed, {}};
+    const auto currentFile = [&] {
+        return pictureRevision(job.input.path) == job.sourceRevision &&
+               (!job.sourceFileRevision || fileRevision(job.input.path) == job.sourceFileRevision);
+    };
+    if (!currentFile()) return {RotateSaveStatus::SourceChanged, {}};
+    auto request = job.input;
+    request.generation = job.generation;
+    PixelBuffer pixels = readFullPicturePixels(request, latest, {}, PixelAlpha::Straight);
+    if ((pixels.width != job.width || pixels.height != job.height || pixels.bgra.empty()) &&
+        static_cast<std::uint64_t>(job.width) * job.height <= previewByteLimit / 4) {
+        auto decoded = decode(request, latest);
+        if (decoded.image.previewOnly()) return {RotateSaveStatus::Unavailable, {}};
+        pixels = std::move(decoded.image.preview);
+    }
+    if (cancelled()) return {RotateSaveStatus::WriteFailed, {}};
+    if (!currentFile()) return {RotateSaveStatus::SourceChanged, {}};
+    if (pixels.width != job.width || pixels.height != job.height || pixels.bgra.empty())
+        return {RotateSaveStatus::Unavailable, {}};
+    if (job.orientation.turns) pixels = orientPixels(pixels, job.orientation);
+    const auto canPublish = [&] {
+        return !cancelled() && (!job.sourceFileRevision || fileRevision(job.input.path) == job.sourceFileRevision);
+    };
+    if (!savePicture(job.input.path, pixels, job.format, job.sourceRevision, true, 95, canPublish))
+        return {currentFile() ? RotateSaveStatus::WriteFailed : RotateSaveStatus::SourceChanged, {}};
+    std::optional<SourceRevision> saved;
+    if (const auto picture = pictureRevision(job.input.path)) {
+        if (const auto file = fileRevision(job.input.path)) saved = SourceRevision{*picture, *file};
+    }
+    return {RotateSaveStatus::Saved, saved};
+}
 
 ExportResult exportFullPicture(const FullPictureExport& job, const std::atomic<std::uint64_t>& latest) {
     const auto cancelled = [&] { return latest.load(std::memory_order_relaxed) != job.generation; };
@@ -269,6 +317,26 @@ void App::save() {
     dialog.hwndOwner = window;
     dialog.lpstrTitle = tr(entry ? L"提取原图…" : L"保存原文件副本");
     dialog.lpstrInitialDir = directory.c_str();
+    std::wstring filter;
+    std::wstring defExt;
+    const auto extension = fs::path(name).extension().native();
+    if (extension.size() > 1 && extension.front() == L'.') {
+        defExt = extension.substr(1);
+        std::wstring label = defExt;
+        for (auto& ch : label) ch = static_cast<wchar_t>(std::towupper(ch));
+        filter += label + L" (*" + extension + L")";
+        filter.push_back(L'\0');
+        filter += L"*" + extension;
+        filter.push_back(L'\0');
+    }
+    filter += tr(L"所有文件");
+    filter += L" (*.*)";
+    filter.push_back(L'\0');
+    filter += L"*.*";
+    filter.push_back(L'\0');
+    filter.push_back(L'\0');
+    dialog.lpstrFilter = filter.c_str();
+    if (!defExt.empty()) dialog.lpstrDefExt = defExt.c_str();
     dialog.lpstrFile = buffer.data();
     dialog.nMaxFile = static_cast<DWORD>(buffer.size());
     dialog.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
@@ -277,8 +345,8 @@ void App::save() {
         askSavePath(dialog, directory / name, darkMode_, highContrast_);
     if (!target) return;
     if (!entry) {
-        if (!CopyFileW(source.c_str(), target->c_str(), FALSE))
-            warn(L"无法保存副本。请检查目标位置是否可写。");
+        if (copyOriginalPicture(source, *target)) showBrowseFeedback(L"已保存副本");
+        else warn(L"无法保存副本。请检查目标位置是否可写。");
         return;
     }
     std::error_code error;
@@ -666,6 +734,146 @@ void App::applyPictureExport() {
     warn(L"无法导出 PNG。请选择可写的位置和不同于原文件的文件名。");
 }
 
+void App::scheduleRotateSave() {
+    if (!prefs_.autoSaveRotate) return;
+    if (view_.turns == 0) {
+        cancelPendingRotateSave();
+        retryRotateSaveAfterLoad_ = false;
+        return;
+    }
+    const auto format = hasSourceFile() ? rotateSaveFormat(current_) : std::nullopt;
+    const bool eligible = format && !inWebtoon() && !compareActive() && !loading_ && !image_.previewOnly() &&
+                          image_.pages < 2 && image_.animationFrames < 2 &&
+                          image_.animation == AnimationFormat::None && image_.detectedExtension.empty();
+    if (!eligible) {
+        cancelPendingRotateSave();
+        showBrowseFeedback(L"当前格式不支持旋转后自动保存");
+        return;
+    }
+    const bool activeForCurrent = (rotateSaveInFlight_ && samePath(rotateSaveActivePath_, current_)) ||
+        std::ranges::any_of(rotateSaveQueue_, [&](const auto& item) { return samePath(item.input.path, current_); });
+    if (activeForCurrent) {
+        retryRotateSaveAfterLoad_ = true;
+        return;
+    }
+    if (pendingRotateSave_ && samePath(pendingRotateSave_->input.path, current_)) {
+        pendingRotateSave_->orientation.turns = view_.turns;
+        SetTimer(window, rotateSaveTimer, 400, nullptr);
+        return;
+    }
+    auto request = currentRequest();
+    request.maxWidth = image_.width;
+    request.maxHeight = image_.height;
+    request.advancedColor = request.diskCache = request.cachePngRows = request.retainJxlRows = false;
+    request.allowArchiveTemp = false;
+    request.ippStillSingleFrame = image_.ippStillSingleFrame();
+    pendingRotateSave_ = RotateSaveRequest{
+        .input = std::move(request),
+        .format = *format,
+        .sourceRevision = PictureRevision{image_.fileBytes, image_.modified},
+        .sourceFileRevision = fileRevision(current_),
+        .orientation = View{.turns = view_.turns},
+        .width = image_.width,
+        .height = image_.height,
+    };
+    SetTimer(window, rotateSaveTimer, 400, nullptr);
+}
+
+void App::cancelPendingRotateSave() {
+    KillTimer(window, rotateSaveTimer);
+    pendingRotateSave_.reset();
+}
+
+void App::flushRotateSave() {
+    KillTimer(window, rotateSaveTimer);
+    if (!pendingRotateSave_) return;
+    auto job = std::move(*pendingRotateSave_);
+    pendingRotateSave_.reset();
+    previewCache_.forgetFile(job.input.path);
+    std::erase_if(rotateSaveQueue_, [&](const auto& item) {
+        return samePath(item.input.path, job.input.path);
+    });
+    rotateSaveQueue_.push_back(std::move(job));
+    submitNextRotateSave();
+}
+
+void App::submitNextRotateSave() {
+    if (rotateSaveInFlight_ || rotateSaveQueue_.empty()) return;
+    try {
+        if (!rotateSaveWorker_)
+            rotateSaveWorker_ = std::make_unique<RotateSaveWorker>(window, rotateSaved, saveRotatedPicture);
+        auto job = std::move(rotateSaveQueue_.front());
+        rotateSaveQueue_.pop_front();
+        auto event = std::make_shared<WinHandle>(takeHandle(CreateEventW(nullptr, TRUE, FALSE, nullptr)));
+        rotateSaveDone_ = event;
+        job.doneEvent = std::move(event);
+        rotateSaveActivePath_ = job.input.path;
+        rotateSaveInFlight_ = true;
+        if (samePath(rotateSaveActivePath_, current_)) showBrowseFeedback(L"正在保存旋转…");
+        rotateSaveWorker_->submit(std::move(job));
+    } catch (const std::exception&) {
+        rotateSaveInFlight_ = false;
+        rotateSaveDone_.reset();
+        rotateSaveActivePath_.clear();
+        showBrowseFeedback(L"无法自动保存旋转，请检查写入权限");
+    }
+}
+
+void App::applyRotateSave() {
+    if (!rotateSaveWorker_) return;
+    auto completed = rotateSaveWorker_->take();
+    if (!completed) return;
+    rotateSaveInFlight_ = false;
+    rotateSaveDone_.reset();
+    rotateSaveActivePath_.clear();
+    const auto& [job, result] = *completed;
+    previewCache_.forgetFile(job.input.path);
+    if (samePath(job.input.path, current_) && !activeArchive_ && !inWebtoon()) {
+        if (result.status == RotateSaveStatus::Saved) {
+            view_.turns = (view_.turns - job.orientation.turns + 4) % 4;
+            retryRotateSaveAfterLoad_ = prefs_.autoSaveRotate && view_.turns != 0;
+            open(current_, {.buildFolder = false, .page = page_, .preserveView = true, .skipAutoReading = true});
+            if (result.savedRevision) sourceRevision_ = result.savedRevision;
+            showBrowseFeedback(L"已自动保存旋转");
+        } else {
+            retryRotateSaveAfterLoad_ = false;
+            showBrowseFeedback(result.status == RotateSaveStatus::SourceChanged ? L"原文件已更改，未自动保存旋转" :
+                result.status == RotateSaveStatus::Unavailable ? L"无法读取原图，未自动保存旋转" :
+                L"无法自动保存旋转，请检查写入权限");
+        }
+    }
+    submitNextRotateSave();
+}
+
+void App::drainRotateSaves() {
+    KillTimer(window, rotateSaveTimer);
+    if (pendingRotateSave_) {
+        auto job = std::move(*pendingRotateSave_);
+        pendingRotateSave_.reset();
+        previewCache_.forgetFile(job.input.path);
+        std::erase_if(rotateSaveQueue_, [&](const auto& item) {
+            return samePath(item.input.path, job.input.path);
+        });
+        rotateSaveQueue_.push_back(std::move(job));
+    }
+    if (rotateSaveInFlight_) {
+        if (rotateSaveDone_ && *rotateSaveDone_) WaitForSingleObject(rotateSaveDone_->get(), 5000);
+        if (rotateSaveWorker_) (void)rotateSaveWorker_->take();
+        rotateSaveInFlight_ = false;
+        rotateSaveDone_.reset();
+        rotateSaveActivePath_.clear();
+    }
+    while (!rotateSaveQueue_.empty()) {
+        auto job = std::move(rotateSaveQueue_.front());
+        rotateSaveQueue_.pop_front();
+        previewCache_.forgetFile(job.input.path);
+        std::atomic<std::uint64_t> active{0};
+        job.generation = 0;
+        job.doneEvent.reset();
+        (void)saveRotatedPicture(job, active);
+    }
+}
+
 void App::prepareFileChange() {
     flushProgress();
     resetProgress();
@@ -760,6 +968,7 @@ void App::renamePicture() {
         reportFileError(tr(L"找不到要重命名的图片文件。"), attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY);
         return;
     }
+    drainRotateSaves();
     const bool resumeScan = scanning_ && !selectingFolder_;
     prepareFileChange();
     const bool renamed = MoveFileExW(source.c_str(), target.c_str(), 0) != FALSE;
@@ -811,6 +1020,15 @@ void App::removePicture() {
     if (sourceAttributes == INVALID_FILE_ATTRIBUTES || (sourceAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         reportFileError(tr(L"找不到要删除的图片文件。"), sourceAttributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY);
         return;
+    }
+    if (pendingRotateSave_ && samePath(pendingRotateSave_->input.path, source)) cancelPendingRotateSave();
+    std::erase_if(rotateSaveQueue_, [&](const auto& item) { return samePath(item.input.path, source); });
+    if (rotateSaveInFlight_ && samePath(rotateSaveActivePath_, source)) {
+        if (rotateSaveDone_ && *rotateSaveDone_) WaitForSingleObject(rotateSaveDone_->get(), 5000);
+        if (rotateSaveWorker_) (void)rotateSaveWorker_->take();
+        rotateSaveInFlight_ = false;
+        rotateSaveDone_.reset();
+        rotateSaveActivePath_.clear();
     }
     const bool resumeScan = scanning_ && !selectingFolder_;
     prepareFileChange();

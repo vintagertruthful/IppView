@@ -474,6 +474,8 @@ void App::shutdown() {
     archiveWorker_.reset();
     archiveExtractWorker_.reset();
     exportWorker_.reset();
+    rotateSaveWorker_.reset();
+    rotateSaveDone_.reset();
     sourceRevisionWorker_.reset();
     webtoon_.reset();
     handoff_.clearWaiting();

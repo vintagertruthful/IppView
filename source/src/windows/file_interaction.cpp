@@ -19,15 +19,6 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using ExplorerRanks = std::unordered_map<std::wstring, size_t>;
 
-std::wstring win32Path(const fs::path& path) {
-    auto name = path.native();
-    if (name.size() >= MAX_PATH && path.is_absolute() && !name.starts_with(L"\\\\?\\") &&
-        !name.starts_with(L"\\\\.\\")) {
-        name = name.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + name.substr(2) : L"\\\\?\\" + name;
-    }
-    return name;
-}
-
 std::wstring explorerPath(const fs::path& path) {
     auto name = win32Path(path);
     const DWORD needed = GetLongPathNameW(name.c_str(), nullptr, 0);
@@ -96,6 +87,15 @@ std::optional<std::uint64_t> fileSortValue(const fs::path& path, FolderSort by) 
 }
 
 } // namespace
+
+std::wstring win32Path(const fs::path& path) {
+    auto name = path.native();
+    if (name.size() >= MAX_PATH && path.is_absolute() && !name.starts_with(L"\\\\?\\") &&
+        !name.starts_with(L"\\\\.\\")) {
+        name = name.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + name.substr(2) : L"\\\\?\\" + name;
+    }
+    return name;
+}
 
 std::optional<FileRevision> fileRevision(HANDLE file) {
     BY_HANDLE_FILE_INFORMATION info{};

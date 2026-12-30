@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ippview {
@@ -23,6 +24,7 @@ struct FileRevision {
     bool operator==(const FileRevision&) const = default;
 };
 
+std::wstring win32Path(const std::filesystem::path& path);
 std::optional<FileRevision> fileRevision(HANDLE file);
 std::optional<FileRevision> fileRevision(const std::filesystem::path& path);
 std::optional<FileRevision> folderIdentity(const std::filesystem::path& path);

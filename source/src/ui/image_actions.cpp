@@ -1,6 +1,7 @@
 #include "localization.h"
 #include "image_actions.h"
 #include "chrome_theme.h"
+#include "win_handle.h"
 
 #include <commdlg.h>
 #include <shellapi.h>
@@ -134,7 +135,9 @@ bool encodePicture(IWICImagingFactory* factory, IStream* stream, const PixelBuff
     ComPtr<IWICBitmap> bitmap;
     ComPtr<IWICFormatConverter> converter;
     const bool jpeg = format == PictureFormat::Jpeg;
-    if (FAILED(factory->CreateEncoder(jpeg ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng, nullptr, &encoder)) ||
+    const bool bmp = format == PictureFormat::Bmp;
+    const auto& container = jpeg ? GUID_ContainerFormatJpeg : bmp ? GUID_ContainerFormatBmp : GUID_ContainerFormatPng;
+    if (FAILED(factory->CreateEncoder(container, nullptr, &encoder)) ||
         FAILED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) ||
         FAILED(encoder->CreateNewFrame(&frame, &options))) return false;
     if (jpeg && options) {
@@ -146,7 +149,7 @@ bool encodePicture(IWICImagingFactory* factory, IStream* stream, const PixelBuff
         if (FAILED(options->Write(1, &property, &value))) return false;
     }
     if (FAILED(frame->Initialize(options.Get())) || FAILED(frame->SetSize(pixels.width, pixels.height))) return false;
-    if (jpeg) {
+    if (jpeg || bmp) {
         const auto stride = (pixels.width * 3 + 3) & ~3u;
         std::vector<BYTE> row(stride);
         auto target = GUID_WICPixelFormat24bppBGR;
@@ -181,7 +184,7 @@ bool encodePicture(IWICImagingFactory* factory, const fs::path& path, const Pixe
                    PictureFormat format, unsigned jpegQuality, const std::function<bool()>& canContinue = {}) {
     ComPtr<IWICStream> stream;
     return factory && SUCCEEDED(factory->CreateStream(&stream)) &&
-           SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+           SUCCEEDED(stream->InitializeFromFilename(win32Path(path).c_str(), GENERIC_WRITE)) &&
            encodePicture(factory, stream.Get(), pixels, format, jpegQuality / 100.0f, canContinue);
 }
 
@@ -589,7 +592,9 @@ bool publishPicture(const fs::path& destination, bool replaceExisting, const aut
         wchar_t name[40]{};
         StringFromGUID2(guid, name, static_cast<int>(std::size(name)));
         const auto temp = destination.parent_path() / (std::wstring(L".ippview-") + name + L".tmp");
-        const HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const auto tempPath = win32Path(temp);
+        const auto destinationPath = win32Path(destination);
+        const HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
             if (GetLastError() == ERROR_FILE_EXISTS) continue;
             return false;
@@ -598,12 +603,12 @@ bool publishPicture(const fs::path& destination, bool replaceExisting, const aut
         bool saved = false;
         try {
             const DWORD flags = MOVEFILE_WRITE_THROUGH | (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0);
-            saved = writeAndCheck(temp) && MoveFileExW(temp.c_str(), destination.c_str(), flags);
+            saved = writeAndCheck(temp) && MoveFileExW(tempPath.c_str(), destinationPath.c_str(), flags);
         } catch (...) {
-            DeleteFileW(temp.c_str());
+            DeleteFileW(tempPath.c_str());
             throw;
         }
-        if (!saved) DeleteFileW(temp.c_str());
+        if (!saved) DeleteFileW(tempPath.c_str());
         return saved;
     }
     return false;
@@ -634,6 +639,37 @@ bool savePngBands(const fs::path& destination, unsigned width, unsigned height,
     return false;
 }
 #endif
+
+bool copyOriginalPicture(const fs::path& source, const fs::path& target) {
+    if (source.empty() || target.empty()) return false;
+    std::error_code error;
+    const bool same = _wcsicmp(source.lexically_normal().c_str(), target.lexically_normal().c_str()) == 0 ||
+                      fs::equivalent(source, target, error);
+    const auto input = takeHandle(CreateFileW(win32Path(source).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!input) return false;
+    if (same) return true;
+    return publishPicture(target, true, [&](const fs::path& temp) {
+        const auto output = takeHandle(CreateFileW(win32Path(temp).c_str(), GENERIC_WRITE, 0, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!output) return false;
+        std::vector<BYTE> buffer(64 * 1024);
+        for (;;) {
+            DWORD read{};
+            if (!ReadFile(input.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr))
+                return false;
+            if (!read) return FlushFileBuffers(output.get()) != FALSE;
+            DWORD offset{};
+            while (offset < read) {
+                DWORD written{};
+                if (!WriteFile(output.get(), buffer.data() + offset, read - offset, &written, nullptr) || !written)
+                    return false;
+                offset += written;
+            }
+        }
+    });
+}
 
 bool savePicture(const fs::path& destination, const PixelBuffer& pixels, PictureFormat format,
                  std::optional<PictureRevision> expected, bool replaceExisting, unsigned jpegQuality,

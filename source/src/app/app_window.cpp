@@ -147,6 +147,7 @@ void App::onTimer(UINT_PTR id) {
         startVision(false, false);
         break;
     case detailTimer: requestDetail(); break;
+    case rotateSaveTimer: flushRotateSave(); break;
     case wheelFallbackTimer: {
         // Nested Windows message loops can dispatch input without returning
         // to nextMessage(). Only advance an overdue frame in that case.
@@ -273,6 +274,7 @@ LRESULT App::appMessage(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case archiveExtracted: applyArchiveExtract(); return 0;
     case exportFinished: applyPictureExport(); return 0;
+    case rotateSaved: applyRotateSave(); return 0;
     case sourceRevisionReady: applySourceRevision(); return 0;
     case webtoonLayoutReady: applyWebtoonLayout(); return 0;
     case webtoonPixelsReady:
@@ -513,6 +515,23 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
         releasePreloadedNative();
         return 0;
     case WM_SIZE: onSize(wp); return 0;
+    case WM_WINDOWPOSCHANGING: {
+        auto& pos = *reinterpret_cast<WINDOWPOS*>(lp);
+        if (!fullscreen_ && IsZoomed(window) && !IsIconic(window) &&
+            !submittingRoundedDrag_ && !roundedDragActive_ &&
+            !(pos.flags & (SWP_NOSIZE | SWP_NOMOVE | SWP_HIDEWINDOW))) {
+            const RECT proposed{pos.x, pos.y, pos.x + pos.cx, pos.y + pos.cy};
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const RECT work = maximizedWorkArea(monitor);
+                pos.x = work.left;
+                pos.y = work.top;
+                pos.cx = work.right - work.left;
+                pos.cy = work.bottom - work.top;
+            }
+        }
+        break;
+    }
     case WM_WINDOWPOSCHANGED: {
         const auto result = DefWindowProcW(window, message, wp, lp);
         onWindowPosition(reinterpret_cast<const WINDOWPOS*>(lp)->flags);
@@ -527,6 +546,15 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SETTINGCHANGE: case WM_THEMECHANGED:
+        if (message == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA &&
+            !fullscreen_ && IsZoomed(window) && !IsIconic(window)) {
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const RECT work = maximizedWorkArea(monitor);
+                SetWindowPos(window, nullptr, work.left, work.top, work.right - work.left,
+                             work.bottom - work.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
         updateTheme();
         updateDisplayProfile(true);
         updateBorderlessTitle();
@@ -536,8 +564,8 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
         DefWindowProcW(window, message, wp, lp);
         auto& info = *reinterpret_cast<MINMAXINFO*>(lp);
         MONITORINFO monitor{sizeof(MONITORINFO)};
-        if (borderless_ && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
-            const auto& work = monitor.rcWork;
+        if (!fullscreen_ && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            const RECT work = maximizedWorkArea(monitor);
             info.ptMaxPosition = {work.left - monitor.rcMonitor.left, work.top - monitor.rcMonitor.top};
             info.ptMaxSize = {work.right - work.left, work.bottom - work.top};
         }
@@ -672,6 +700,7 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         if (updates_.applying() && updates_.busy()) return 0;
         if (!editor_.confirmClose()) return 0;
+        drainRotateSaves();
         flushProgress();
         saveViewerPlacement();
         break;

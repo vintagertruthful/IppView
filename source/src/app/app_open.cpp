@@ -381,6 +381,11 @@ void App::open(fs::path file, OpenOptions options) {
     wholeChapter_ = options.wholeChapter;
     offerProgress_ = !options.skipAutoReading && !options.preserveView && (options.buildFolder || wholeChapter_);
     if (!options.preserveView) hdrRequested_ = false;
+    if (pendingRotateSave_) {
+        if (!samePath(pendingRotateSave_->input.path, file)) flushRotateSave();
+        else cancelPendingRotateSave();
+    }
+    if (!options.preserveView) retryRotateSaveAfterLoad_ = false;
     resetSourceRevision();
     cancelArchiveScan();
     auto previousVision = std::move(visionPreview_);
@@ -998,6 +1003,8 @@ void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
         if (!reading()) considerReading(image_, true);
         else readingCheckPending_ = carryReading_ = false;
     }
+    if (std::exchange(retryRotateSaveAfterLoad_, false) && prefs_.autoSaveRotate && view_.turns != 0)
+        scheduleRotateSave();
 }
 
 } // namespace ippview::viewer

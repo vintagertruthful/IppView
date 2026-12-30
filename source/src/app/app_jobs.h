@@ -2,6 +2,7 @@
 #include "launch.h"
 #include "image_actions.h"
 #include "preview_plan.h"
+#include "win_handle.h"
 
 namespace ippview::viewer {
 
@@ -67,8 +68,27 @@ struct FullPictureExport {
 
 enum class ExportResult { WriteFailed, Saved, FullSizeUnavailable, SourceChanged, TooSmall };
 
+struct RotateSaveRequest {
+    DecodeRequest input;
+    PictureFormat format{PictureFormat::Png};
+    PictureRevision sourceRevision;
+    std::optional<FileRevision> sourceFileRevision;
+    View orientation;
+    unsigned width{}, height{};
+    std::shared_ptr<WinHandle> doneEvent;
+    std::uint64_t generation{};
+};
+
+enum class RotateSaveStatus { WriteFailed, Saved, Unavailable, SourceChanged };
+
+struct RotateSaveResult {
+    RotateSaveStatus status{RotateSaveStatus::WriteFailed};
+    std::optional<SourceRevision> savedRevision;
+};
+
 FolderResult scanFolder(const FolderRequest& request, const std::atomic<std::uint64_t>& latest);
 DecodedPreview decodePreview(const PreviewRequest& request, const std::atomic<std::uint64_t>& latest);
 ExportResult exportFullPicture(const FullPictureExport& job, const std::atomic<std::uint64_t>& latest);
+RotateSaveResult saveRotatedPicture(const RotateSaveRequest& job, const std::atomic<std::uint64_t>& latest);
 
 } // namespace ippview::viewer

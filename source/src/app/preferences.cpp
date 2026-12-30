@@ -99,6 +99,7 @@ constexpr std::array fields{
     BooleanField{L"viewer", L"readingReminder", &Preferences::readingReminder},
     BooleanField{L"viewer", L"rememberReading", &Preferences::rememberReading},
     BooleanField{L"viewer", L"autoRotateExif", &Preferences::autoExif},
+    BooleanField{L"viewer", L"autoSaveRotate", &Preferences::autoSaveRotate},
     BooleanField{L"color", L"embeddedIcc", &Preferences::embeddedIcc},
     BooleanField{L"color", L"displayIcc", &Preferences::displayIcc},
     BooleanField{L"color", L"showHdrButton", &Preferences::showHdrButton},

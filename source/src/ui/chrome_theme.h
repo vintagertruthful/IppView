@@ -38,6 +38,7 @@ int preferredCornerDiameter(CornerTarget target);
 void selectWindowCorners(const CornerPreferences& choices);
 void initializeWindowChrome(HWND mainWindow, bool forceLegacy);
 bool usesLegacyWindowChrome();
+RECT maximizedWorkArea(const MONITORINFO& monitor);
 void setChromeWindowCorners(HWND window, bool rounded, CornerTarget target);
 void setCompactChromeCorners(HWND window, bool rounded, COLORREF outline, COLORREF face);
 void setChromeNonClientRendering(HWND window, bool native);

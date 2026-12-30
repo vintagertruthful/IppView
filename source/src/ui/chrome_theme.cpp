@@ -11,6 +11,7 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <new>
+#include <shellapi.h>
 #include <uxtheme.h>
 #include <windowsx.h>
 
@@ -606,11 +607,45 @@ LRESULT CALLBACK captionProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UI
     case WM_EXITSIZEMOVE:
         state.sizing = false;
         break;
+    case WM_WINDOWPOSCHANGING: {
+        auto& pos = *reinterpret_cast<WINDOWPOS*>(lp);
+        if (!IsIconic(window) && IsZoomed(window) &&
+            !(pos.flags & (SWP_NOSIZE | SWP_NOMOVE | SWP_HIDEWINDOW))) {
+            const RECT proposed{pos.x, pos.y, pos.x + pos.cx, pos.y + pos.cy};
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const RECT work = maximizedWorkArea(monitor);
+                pos.x = work.left;
+                pos.y = work.top;
+                pos.cx = work.right - work.left;
+                pos.cy = work.bottom - work.top;
+            }
+        }
+        break;
+    }
+    case WM_GETMINMAXINFO: {
+        const auto result = DefSubclassProc(window, message, wp, lp);
+        auto& info = *reinterpret_cast<MINMAXINFO*>(lp);
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            const RECT work = maximizedWorkArea(monitor);
+            info.ptMaxPosition = {work.left - monitor.rcMonitor.left, work.top - monitor.rcMonitor.top};
+            info.ptMaxSize = {work.right - work.left, work.bottom - work.top};
+        }
+        return result;
+    }
     case WM_NCCALCSIZE: {
         auto& client = wp ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0] : *reinterpret_cast<RECT*>(lp);
         const int titleHeight = MulDiv(ui::captionMin, windowDpi(window), 96);
         if (IsZoomed(window)) {
-            DefSubclassProc(window, message, wp, lp);
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const RECT work = maximizedWorkArea(monitor);
+                client.left = std::max(client.left, work.left);
+                client.top = std::max(client.top, work.top);
+                client.right = std::min(client.right, work.right);
+                client.bottom = std::min(client.bottom, work.bottom);
+            }
             client.top = std::min(client.bottom, client.top + titleHeight);
         } else compactChromeClient(client, titleHeight);
         return 0;
@@ -773,6 +808,36 @@ void initializeWindowChrome(HWND mainWindow, bool forceLegacy) {
 
 bool usesLegacyWindowChrome() {
     return legacyChrome;
+}
+
+RECT maximizedWorkArea(const MONITORINFO& monitor) {
+    RECT work = monitor.rcWork;
+    if (EqualRect(&work, &monitor.rcMonitor)) {
+        APPBARDATA state{sizeof(state)};
+        if ((SHAppBarMessage(ABM_GETSTATE, &state) & ABS_AUTOHIDE) != 0) {
+            constexpr std::array<UINT, 4> edges{ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT};
+            const bool primary = (monitor.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            for (const UINT edge : edges) {
+                APPBARDATA bar{sizeof(bar)};
+                bar.uEdge = edge;
+                bar.rc = monitor.rcMonitor;
+                UINT_PTR hwnd = 0;
+#ifdef ABM_GETAUTOHIDEBAREX
+                hwnd = SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &bar);
+#endif
+                if (!hwnd && primary) hwnd = SHAppBarMessage(ABM_GETAUTOHIDEBAR, &bar);
+                if (!hwnd) continue;
+                constexpr LONG inset = 2;
+                switch (edge) {
+                case ABE_BOTTOM: work.bottom = std::max(work.top, work.bottom - inset); break;
+                case ABE_TOP: work.top = std::min(work.bottom, work.top + inset); break;
+                case ABE_LEFT: work.left = std::min(work.right, work.left + inset); break;
+                case ABE_RIGHT: work.right = std::max(work.left, work.right - inset); break;
+                }
+            }
+        }
+    }
+    return work;
 }
 
 void setChromeNonClientRendering(HWND window, bool native) {

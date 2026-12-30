@@ -444,6 +444,7 @@ void App::command(Command id) {
             view_.rotate(size, imageSize(), id == RotateRight ? 1 : -1);
             if (borderless_) fitBorderlessFrame(scale);
             refresh();
+            scheduleRotateSave();
         }
         break;
     case FlipHorizontal:

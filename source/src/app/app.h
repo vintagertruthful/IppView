@@ -32,6 +32,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -70,6 +71,7 @@ inline constexpr UINT smokeSetEmbeddedIcc = WM_APP + 33;
 inline constexpr UINT smokeSnapshotCanvas = WM_APP + 34;
 inline constexpr UINT titlePaintReady = WM_APP + 36;
 inline constexpr UINT smokeTitlePointer = WM_APP + 37;
+inline constexpr UINT rotateSaved = WM_APP + 38;
 
 inline bool hasLongAspect(Point size) { return size.x > 0 && size.y >= size.x * 2.5f; }
 
@@ -253,6 +255,7 @@ private:
     using ArchiveWorker = LatestWorker<ArchiveScanRequest, ArchiveScanResult>;
     using ArchiveExtractWorker = LatestWorker<ArchiveExtractRequest, ArchiveStatus>;
     using ExportWorker = LatestWorker<FullPictureExport, ExportResult>;
+    using RotateSaveWorker = LatestWorker<RotateSaveRequest, RotateSaveResult>;
     using SourceRevisionWorker = LatestWorker<SourceRevisionRequest, std::optional<SourceRevision>>;
     using DetailWorker = LatestWorker<RegionRequest, RegionResult>;
     using PngCacheWorker = LatestWorker<PngCacheRequest, std::shared_ptr<PngRowCache>>;
@@ -425,6 +428,13 @@ private:
     std::unique_ptr<ArchiveWorker> archiveWorker_;
     std::unique_ptr<ArchiveExtractWorker> archiveExtractWorker_;
     std::unique_ptr<ExportWorker> exportWorker_;
+    std::unique_ptr<RotateSaveWorker> rotateSaveWorker_;
+    std::optional<RotateSaveRequest> pendingRotateSave_;
+    std::deque<RotateSaveRequest> rotateSaveQueue_;
+    std::shared_ptr<WinHandle> rotateSaveDone_;
+    fs::path rotateSaveActivePath_;
+    bool rotateSaveInFlight_{};
+    bool retryRotateSaveAfterLoad_{};
     std::unique_ptr<SourceRevisionWorker> sourceRevisionWorker_;
     std::optional<SourceRevision> sourceRevision_, pendingSourceRevision_;
     bool sourceRevisionPending_{};
@@ -902,6 +912,12 @@ private:
     void compressPicture();
     void outputPicture(Command id);
     void applyPictureExport();
+    void scheduleRotateSave();
+    void flushRotateSave();
+    void submitNextRotateSave();
+    void cancelPendingRotateSave();
+    void applyRotateSave();
+    void drainRotateSaves();
     bool confirmPreviewExport(const PixelBuffer& pixels);
     void prepareFileChange();
     void renamePicture();
